@@ -6,6 +6,7 @@ import type { MessageKind, SessionUsage, ToolCall, Turn } from './breakdown.ts';
 import { CLAUDE_CODE_COMPACTION } from './compaction.ts';
 import { claudeAgentTranscriptId, claudeAgentWindow } from './claude-agent.ts';
 import { emptyMessageChars, openDatabase } from './opencode.ts';
+import { emptyUsedNames, recordCall } from './used-names.ts';
 
 const PROJECTS_PATH = join(homedir(), '.claude/projects');
 /** Where OpenChamber's Claude provider kept, until its state moved to OpenCode's database, which transcript backs each session. */
@@ -63,6 +64,8 @@ function readTranscript(sessionId: string, db: Database | null): SessionUsage | 
   let model: string | null = null;
   let firstUserMessageChars: number | null = null;
   let toolCalls: ToolCall[] = [];
+  const used = emptyUsedNames();
+  let compactedSinceLastTurn = false;
   let messageChars: Record<MessageKind, number> = emptyMessageChars();
   const callsById = new Map<string, ToolCall>();
   let lastTurnAt: number | null = null;
@@ -75,6 +78,7 @@ function readTranscript(sessionId: string, db: Database | null): SessionUsage | 
     if (line.type === 'system' && line.subtype === 'compact_boundary') {
       toolCalls = [];
       messageChars = emptyMessageChars();
+      compactedSinceLastTurn = true;
     }
     const message = line.message;
     if (!message) continue;
@@ -83,6 +87,7 @@ function readTranscript(sessionId: string, db: Database | null): SessionUsage | 
       // One API answer is written as one line per content block, each with the same usage.
       turnsByMessage.set(message.id, toTurn(message.usage));
       model = message.model ?? model;
+      compactedSinceLastTurn = false;
       if (line.timestamp) lastTurnAt = Date.parse(line.timestamp) || lastTurnAt;
       // The cache write says how long the provider keeps it: 5 minutes or 1 hour.
       const written = message.usage.cache_creation;
@@ -95,10 +100,11 @@ function readTranscript(sessionId: string, db: Database | null): SessionUsage | 
           messageChars.toolCalls += JSON.stringify(block.input ?? {}).length;
           // OpenChamber's own tools reach Claude Code as `mcp__openchamber__<tool>`: keep the tool's name.
           const input = block.input && typeof block.input === 'object' ? (block.input as Record<string, unknown>) : {};
-          const call = { tool: (block.name ?? 'tool').replace(/^mcp__openchamber__/, ''), input, outputChars: 0 };
+          const call = { tool: (block.name ?? 'tool').replace(/^mcp__openchamber__/, ''), input, output: { chars: 0, images: 0 } };
           if (block.id && !callsById.has(block.id)) {
             callsById.set(block.id, call);
             toolCalls.push(call);
+            recordCall(used, call.tool, input);
           }
         }
       }
@@ -107,28 +113,38 @@ function readTranscript(sessionId: string, db: Database | null): SessionUsage | 
       const toolResults = blocks.filter((block) => block.type === 'tool_result');
       for (const block of toolResults) {
         const call = block.tool_use_id ? callsById.get(block.tool_use_id) : undefined;
-        if (call) call.outputChars += contentChars(block.content);
-        else toolCalls.push({ tool: 'tool', input: {}, outputChars: contentChars(block.content) });
+        const output = { chars: contentChars(block.content), images: imageCount(block.content) };
+        if (!call) toolCalls.push({ tool: 'tool', input: {}, output });
+        else call.output = { chars: call.output.chars + output.chars, images: call.output.images + output.images };
       }
       if (toolResults.length === 0) {
         const chars = contentChars(blocks);
         messageChars.user += chars;
+        // `/name` typed by the user: a skill, or a command no skill is named after.
+        for (const block of blocks) {
+          const command = block.text?.match(/<command-name>\/([^<]+)<\/command-name>/)?.[1];
+          if (command) used.skills.add(command);
+        }
         if (firstUserMessageChars === null) firstUserMessageChars = chars;
       }
     }
   }
 
   const fullModel = link?.modelId ?? model;
+  const window = catalogLimit(fullModel) ?? (fullModel && db ? claudeAgentWindow(db, fullModel) : null);
   return {
     source: 'claude-code',
     // The link keeps the `[1m]` suffix the transcript drops.
     model: fullModel,
-    catalogLimit: catalogLimit(fullModel) ?? (fullModel && db ? claudeAgentWindow(db, fullModel) : null),
+    catalogLimit: window,
     inputLimit: null,
+    limitSource: window ? 'provider' : null,
+    limitPending: false,
     turns: [...turnsByMessage.values()].filter((turn) => turn.context > 0),
-    compactedSinceLastTurn: false,
-    firstUserMessageChars: firstUserMessageChars ?? 0,
+    compactedSinceLastTurn,
+    firstCallMessages: { chars: firstUserMessageChars ?? 0, images: 0 },
     toolCalls,
+    used,
     messageChars,
     lastTurnAt,
     cacheTtlMs,
@@ -184,6 +200,10 @@ function contentChars(content: string | ContentBlock[] | undefined): number {
   if (!content) return 0;
   if (typeof content === 'string') return content.length;
   return content.reduce((sum, block) => sum + (block.text?.length ?? 0) + contentChars(block.content), 0);
+}
+
+function imageCount(content: string | ContentBlock[] | undefined): number {
+  return typeof content === 'object' ? content.filter((block) => block.type === 'image').length : 0;
 }
 
 function catalogLimit(model: string | null): number | null {

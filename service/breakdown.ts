@@ -1,23 +1,30 @@
 import { bufferTokens } from './compaction.ts';
-import type { CompactionRule } from './compaction.ts';
+import type { CompactionSettings } from './compaction.ts';
+import { estimateTokens, isClaude, tokenRatio } from './estimate.ts';
+import type { Size } from './estimate.ts';
 import { contextLimit } from './limits.ts';
 import { compactionWindow } from './model-limits.ts';
+import { isUsed } from './used-names.ts';
+import type { UsedNames } from './used-names.ts';
 
 export type Source = 'opencode' | 'claude-code';
 
 /** One assistant call: what it sent as context, and what it wrote back. */
 export type Turn = { context: number; output: number; cacheRead: number };
 
-/** A measured piece of the system prompt. `key` is what a call names it by (a skill id, an MCP server). */
+/**
+ * A measured piece of the system prompt. `key` is what a call names it by (a skill id, an MCP server);
+ * `fixed` marks text no call can name, such as the introduction of a catalog.
+ */
 export type PromptPartId = 'agent' | 'instructions' | 'skills' | 'mcp' | 'codemode' | 'openchamber' | 'environment' | 'other';
-export type PromptItem = { label: string; translate?: true; key: string; chars: number };
+export type PromptItem = { label: string; translate?: true; key: string; fixed?: true; chars: number };
 export type PromptPart = { id: PromptPartId; items: PromptItem[] };
 
 /** What the conversation itself is made of, in characters. */
 export type MessageKind = 'user' | 'notices' | 'text' | 'reasoning' | 'toolCalls';
 
 /** One tool call still in the context. `input` is the raw arguments, to see what it touched. */
-export type ToolCall = { tool: string; input: Record<string, unknown>; outputChars: number };
+export type ToolCall = { tool: string; input: Record<string, unknown>; output: Size };
 
 /** What a source read from disk for one session. */
 export type SessionUsage = {
@@ -27,18 +34,24 @@ export type SessionUsage = {
   catalogLimit: number | null;
   /** What a request may fill of that window, when the source caps it below the window. */
   inputLimit: number | null;
+  /** Who gave these limits: OpenCode's server, the Claude provider, or the public catalog, which ignores the user's config. */
+  limitSource: 'server' | 'provider' | 'cache' | null;
+  /** The server may still be loading its models: the limits can change within seconds. */
+  limitPending: boolean;
   turns: Turn[];
   /** A compaction finished after the last counted call: `turns` still ends on the size from before it. */
   compactedSinceLastTurn: boolean;
-  firstUserMessageChars: number;
+  /** What the first counted call carried besides the system prompt. */
+  firstCallMessages: Size;
   toolCalls: ToolCall[];
+  used: UsedNames;
   messageChars: Record<MessageKind, number>;
   /** When the last answer finished, in ms. */
   lastTurnAt: number | null;
   /** How long the provider keeps the prompt cache, when the source says it. */
   cacheTtlMs: number | null;
   /** Free room the harness keeps before compacting, from its settings. */
-  compaction: CompactionRule;
+  compaction: CompactionSettings;
 };
 
 export type CategoryId = 'system' | PromptPartId | 'tools' | 'messages' | 'free';
@@ -63,17 +76,24 @@ export type ContextReport =
       source: Source;
       model: string | null;
       limit: number;
-      /** No source gave the window: `limit` is what the model id tells, or the default. */
+      /** No reliable source gave the window: `limit` is what the model id tells, the default, or a figure still to confirm. */
       limitEstimated: boolean;
       total: number;
       output: number;
       cacheRead: number;
       categories: Category[];
       history: number[];
-      /** `buffer` is what the conversation cannot fill before compaction: the window left above `threshold`. */
-      compaction: { threshold: number; buffer: number; growth: number | null };
+      /** The limits may change within seconds: worth asking again. */
+      limitPending: boolean;
+      /**
+       * `threshold` is where compaction starts or, with `auto` off, what a request may fill. `inputLimit` is what a
+       * request may fill, `buffer` the window left above `threshold`. `near`: the next call may reach it.
+       */
+      compaction: { auto: boolean; threshold: number; inputLimit: number; buffer: number; growth: number | null; near: boolean };
       cache: { lastTurnAt: number | null; ttlMs: number; ttlKnown: boolean };
       compactionEstimated: boolean;
+      /** What the estimated sizes divide by. */
+      charsPerToken: number;
       contributors: Contributor[];
       unused: { category: CategoryId; label: string; tokens: number }[];
       subagents: Subagent[];
@@ -82,13 +102,14 @@ export type ContextReport =
   | { status: 'compacted'; source: Source }
   | { status: 'not-found'; reason: NotFoundReason };
 
-const CHARS_PER_TOKEN = 4;
 const HISTORY_POINTS = 40;
 const TOP_CONTRIBUTORS = 5;
 /** Growth is averaged over the last calls: the start of a session says little about now. */
 const GROWTH_WINDOW = 10;
-/** Anthropic's default prompt cache lifetime, used when the source does not say. */
+/** Used when the source does not say how long the provider keeps the prompt cache. */
 const DEFAULT_CACHE_TTL_MS = 5 * 60_000;
+/** Measured on 2026-12-30: 235 of 239 Claude calls made after 5 to 60 idle minutes hit the cache, none of 41 after that. */
+const OPENCODE_CLAUDE_CACHE_TTL_MS = 60 * 60_000;
 
 const MESSAGE_KINDS: MessageKind[] = ['user', 'notices', 'text', 'reasoning', 'toolCalls'];
 
@@ -98,11 +119,13 @@ const PART_ORDER: PromptPartId[] = ['agent', 'instructions', 'skills', 'mcp', 'c
 /** Parts whose items a call names, so an item no call names is loaded for nothing. */
 const USABLE_PARTS: PromptPartId[] = ['skills', 'mcp', 'codemode'];
 
-export const estimateTokens = (chars: number) => Math.ceil(chars / CHARS_PER_TOKEN);
+/** `size` is in any unit, the same for every entry of a list. */
+type Entry = { label: string; translate?: true; size: number; calls?: number };
 
-type Entry = { label: string; translate?: true; chars: number; calls?: number };
+/** What OpenChamber says of the session: its model, and the window of the model that answered last. */
+export type HostSession = { model: string | null; limit: number | null };
 
-export function buildReport(usage: SessionUsage, promptParts: PromptPart[], subagents: Subagent[], requestedModel: string | null): ContextReport {
+export function buildReport(usage: SessionUsage, promptParts: PromptPart[], subagents: Subagent[], host: HostSession): ContextReport {
   if (usage.compactedSinceLastTurn) {
     return { status: 'compacted', source: usage.source };
   }
@@ -112,35 +135,36 @@ export function buildReport(usage: SessionUsage, promptParts: PromptPart[], suba
     return { status: 'no-turn', source: usage.source };
   }
 
-  const model = usage.model ?? requestedModel;
-  const { tokens: limit, estimated: limitEstimated } = contextLimit(model, usage.catalogLimit);
+  const model = usage.model ?? host.model;
+  const claude = usage.source === 'claude-code' || isClaude(model);
+  const ratio = tokenRatio(claude);
+  const { tokens: limit, estimated: limitEstimated } = contextLimit(usage, model, host.limit);
   const total = last.context;
-  const used = usedNames(usage.toolCalls);
-  // The first call carries the whole system prompt and the first message, nothing else.
-  const systemUsed = clamp(first.context - estimateTokens(usage.firstUserMessageChars), total);
+  // The first call carries the whole system prompt and the first messages, nothing else.
+  const systemUsed = clamp(first.context - estimateTokens(usage.firstCallMessages, ratio), total);
   let prompt = systemUsed;
 
   const parts: Category[] = [];
   for (const id of PART_ORDER) {
     const part = promptParts.find((candidate) => candidate.id === id);
     if (!part) continue;
-    const entries: Entry[] = part.items.map(({ label, translate, key, chars }) => ({
+    const entries: Entry[] = part.items.map(({ label, translate, key, fixed, chars }) => ({
       label,
       ...(translate ? { translate } : {}),
-      chars,
-      ...(USABLE_PARTS.includes(id) ? { calls: callsFor(id, key, used) } : {}),
+      size: chars,
+      ...(USABLE_PARTS.includes(id) && !fixed ? { calls: isUsed(id, key, usage.used) ? 1 : 0 } : {}),
     }));
-    const tokens = clamp(estimateTokens(sum(entries)), prompt);
+    const tokens = clamp(estimateTokens({ chars: sum(entries), images: 0 }, ratio), prompt);
     if (tokens === 0) continue;
     parts.push({ id, tokens, items: split(tokens, entries, USABLE_PARTS.includes(id)) });
     prompt -= tokens;
   }
 
   const toolsByName = new Map<string, number>();
-  for (const call of usage.toolCalls) toolsByName.set(call.tool, (toolsByName.get(call.tool) ?? 0) + call.outputChars);
-  const toolEntries = [...toolsByName].map(([label, chars]) => ({ label, chars }));
-  const tools = clamp(estimateTokens(sum(toolEntries)), total - systemUsed);
-  const messageEntries: Entry[] = MESSAGE_KINDS.map((kind) => ({ label: kind, translate: true, chars: usage.messageChars[kind] }));
+  for (const call of usage.toolCalls) toolsByName.set(call.tool, (toolsByName.get(call.tool) ?? 0) + estimateTokens(call.output, ratio));
+  const toolEntries = [...toolsByName].map(([label, size]) => ({ label, size }));
+  const tools = clamp(sum(toolEntries), total - systemUsed);
+  const messageEntries: Entry[] = MESSAGE_KINDS.map((kind) => ({ label: kind, translate: true, size: usage.messageChars[kind] }));
   const messages = Math.max(0, total - systemUsed - tools);
 
   const unused = parts.flatMap((part) =>
@@ -149,7 +173,7 @@ export function buildReport(usage: SessionUsage, promptParts: PromptPart[], suba
 
   // The largest single things in the context: one tool output, one prompt item.
   const contributors: Contributor[] = [
-    ...usage.toolCalls.map((call) => ({ label: call.tool, detail: describe(call.input), category: 'tools' as const, tokens: estimateTokens(call.outputChars) })),
+    ...usage.toolCalls.map((call) => ({ label: call.tool, detail: describe(call.input), category: 'tools' as const, tokens: Math.min(estimateTokens(call.output, ratio), tools) })),
     ...parts.flatMap((part) =>
       (part.items ?? []).map((item) => ({ label: item.label, ...(item.translate ? { translate: item.translate } : {}), detail: '', category: part.id, tokens: item.tokens })),
     ),
@@ -158,8 +182,12 @@ export function buildReport(usage: SessionUsage, promptParts: PromptPart[], suba
     .slice(0, TOP_CONTRIBUTORS);
 
   const window = compactionWindow({ context: limit, input: usage.inputLimit }) ?? limit;
-  const threshold = window - bufferTokens(usage.compaction, window);
+  const { rule, auto } = usage.compaction;
+  const threshold = auto ? window - bufferTokens(rule, window) : window;
   const growth = averageGrowth(usage.turns);
+  // OpenCode counts the reply and what follows it too, so compaction can come before the last measured total reaches the threshold.
+  const near = auto && total + Math.max(last.output, growth ?? 0) >= threshold;
+  const limitsGiven = usage.limitSource === 'server' || usage.limitSource === 'provider';
 
   return {
     status: 'ok',
@@ -167,6 +195,7 @@ export function buildReport(usage: SessionUsage, promptParts: PromptPart[], suba
     model,
     limit,
     limitEstimated,
+    limitPending: usage.limitPending,
     total,
     output: last.output,
     cacheRead: last.cacheRead,
@@ -176,12 +205,13 @@ export function buildReport(usage: SessionUsage, promptParts: PromptPart[], suba
       ...parts,
       { id: 'tools', tokens: tools, items: split(tools, toolEntries) },
       { id: 'messages', tokens: messages, items: split(messages, messageEntries) },
-      { id: 'free', tokens: Math.max(0, limit - total) },
+      { id: 'free', tokens: Math.max(0, threshold - total) },
     ],
     history: usage.turns.slice(-HISTORY_POINTS).map((turn) => turn.context),
-    compaction: { threshold, buffer: limit - threshold, growth },
-    cache: { lastTurnAt: usage.lastTurnAt, ttlMs: usage.cacheTtlMs ?? DEFAULT_CACHE_TTL_MS, ttlKnown: usage.cacheTtlMs !== null },
-    compactionEstimated: usage.source === 'claude-code',
+    compaction: { auto, threshold, inputLimit: window, buffer: limit - threshold, growth, near },
+    cache: { lastTurnAt: usage.lastTurnAt, ttlMs: usage.cacheTtlMs ?? (claude && usage.source === 'opencode' ? OPENCODE_CLAUDE_CACHE_TTL_MS : DEFAULT_CACHE_TTL_MS), ttlKnown: usage.cacheTtlMs !== null },
+    compactionEstimated: usage.source === 'claude-code' || limitEstimated || !limitsGiven,
+    charsPerToken: ratio.charsPerToken,
     contributors,
     unused,
     subagents,
@@ -196,31 +226,6 @@ function averageGrowth(turns: Turn[]): number | null {
   return Math.round(deltas.reduce((total, delta) => total + delta, 0) / deltas.length);
 }
 
-/** Skills read and tool namespaces reached in the session, from the calls themselves. */
-function usedNames(calls: ToolCall[]) {
-  const skills = new Set<string>();
-  const tools: string[] = [];
-  const code: string[] = [];
-  for (const call of calls) {
-    tools.push(call.tool);
-    if (call.tool === 'skill') {
-      for (const key of ['name', 'id']) if (typeof call.input[key] === 'string') skills.add(call.input[key] as string);
-    }
-    // Code Mode reaches MCP servers from a script: tools.fastmail.x() or tools["laravel-boost"].x().
-    if (typeof call.input.code === 'string') code.push(call.input.code);
-  }
-  return { skills, tools, code: code.join('\n') };
-}
-
-function callsFor(part: PromptPartId, key: string, used: ReturnType<typeof usedNames>): number {
-  if (part === 'skills') return used.skills.has(key) ? 1 : 0;
-  // OpenCode names an MCP tool `<server>_<tool>`, Claude Code `mcp__<server>__<tool>`.
-  const direct = used.tools.filter((tool) => tool === key || tool.startsWith(`${key}_`) || tool.startsWith(`mcp__${key}__`)).length;
-  const escaped = key.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
-  const scripted = used.code.match(new RegExp(`tools(?:\\.${escaped}\\b|\\[["']${escaped}["']\\])`, 'g'))?.length ?? 0;
-  return direct + scripted;
-}
-
 /** What a call touched, in a few words: a path, a command, an address. */
 function describe(input: Record<string, unknown>): string {
   for (const key of ['filePath', 'file_path', 'path', 'command', 'url', 'pattern', 'query', 'name', 'id', 'description', 'code']) {
@@ -233,17 +238,17 @@ function describe(input: Record<string, unknown>): string {
   return '';
 }
 
-const sum = (entries: Entry[]) => entries.reduce((total, entry) => total + entry.chars, 0);
+const sum = (entries: Entry[]) => entries.reduce((total, entry) => total + entry.size, 0);
 
 /** Shares a category's tokens among its items by their size, largest first. */
 function split(tokens: number, entries: Entry[], keepSingle = false): CategoryItem[] {
-  const chars = sum(entries);
-  if (chars === 0 || (entries.length < 2 && !keepSingle)) return [];
+  const whole = sum(entries);
+  if (whole === 0 || (entries.length < 2 && !keepSingle)) return [];
   return entries
-    .map(({ label, translate, chars: size, calls }) => ({
+    .map(({ label, translate, size, calls }) => ({
       label,
       ...(translate ? { translate } : {}),
-      tokens: Math.round((tokens * size) / chars),
+      tokens: Math.round((tokens * size) / whole),
       ...(calls === undefined ? {} : { calls }),
     }))
     .filter((item) => item.tokens > 0)

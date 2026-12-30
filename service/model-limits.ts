@@ -20,8 +20,12 @@ const SERVICE_USER = 'opencode';
 const REQUEST_TIMEOUT_MS = 2000;
 /** The page refreshes after every turn; the model list does not change that often. */
 const MODELS_TTL_MS = 60_000;
-/** One report reads the limits once per subagent: a server that just failed is not asked again within it. */
+/** A server that just failed is not asked again on every call of a running session. */
 const FAILURE_TTL_MS = 10_000;
+/** A model the server did not list may only have been late. */
+const MISS_TTL_MS = 10_000;
+/** A directory's list was complete about one second after the first request, on a server with 117 models. */
+const SETTLE_MS = 4000;
 
 const DEFAULT_ACCESS: RuntimeAccess = { servicePath: SERVICE_PATH, fetch: (...args) => fetch(...args), now: Date.now };
 
@@ -52,43 +56,51 @@ export function findModelLimit(response: unknown, providerID: string, modelID: s
   return toModelLimit(model?.limit);
 }
 
-const runtimeModels = new Map<string, { readAt: number; response: unknown }>();
-const runtimeFailures = new Map<string, { failedAt: number; error: unknown }>();
+/** `pending` while the server may still be loading the providers of the directory: ask again shortly. */
+export type RuntimeLimit = { limit: ModelLimit | null; pending: boolean };
+
+/** `since` is when the answers started that `settled` waits on. */
+type RuntimeRead = { limit: ModelLimit | null; since: number; readAt: number; settled: boolean };
+
+const runtimeReads = new Map<string, RuntimeRead>();
+const runtimeFailures = new Map<string, number>();
 
 /**
  * The limits the running OpenCode server applies to a model: unlike the models.dev cache, they
- * carry what the provider and the user's config changed. Null whenever the server cannot say.
+ * carry what the provider and the user's config changed. A null limit whenever the server cannot say.
+ *
+ * The server answers for a directory before its plugins finish loading: with no model, then with some, then
+ * with the config's overrides. So an answer only counts once it comes `SETTLE_MS` after the first
+ * one, or when it repeats what an earlier settled answer said.
  */
 export async function runtimeLimit(
   providerID: string,
   modelID: string,
   directory: string | null,
   access: RuntimeAccess = DEFAULT_ACCESS,
-): Promise<ModelLimit | null> {
-  try {
-    return findModelLimit(await readRuntimeModels(directory, access), providerID, modelID);
-  } catch {
-    return null;
-  }
-}
-
-async function readRuntimeModels(directory: string | null, access: RuntimeAccess): Promise<unknown> {
-  const key = directory ?? '';
-  const cached = runtimeModels.get(key);
-  if (cached && access.now() - cached.readAt < MODELS_TTL_MS) return cached.response;
-  const failure = runtimeFailures.get(key);
-  if (failure && access.now() - failure.failedAt < FAILURE_TTL_MS) throw failure.error;
+): Promise<RuntimeLimit> {
+  const key = JSON.stringify([directory, providerID, modelID]);
+  const now = access.now();
+  const known = runtimeReads.get(key);
+  const recent = known && now - known.readAt < (known.limit ? MODELS_TTL_MS : MISS_TTL_MS) ? known : undefined;
+  if (recent?.settled) return { limit: recent.limit, pending: false };
+  const failedAt = runtimeFailures.get(key);
+  if (failedAt !== undefined && now - failedAt < FAILURE_TTL_MS) return { limit: null, pending: false };
 
   try {
-    const response = await fetchRuntimeModels(directory, access);
-    runtimeModels.set(key, { readAt: access.now(), response });
+    const limit = findModelLimit(await fetchRuntimeModels(directory, access), providerID, modelID);
+    const since = recent?.since ?? now;
+    const settled = now - since >= SETTLE_MS || (known?.settled === true && sameLimit(known.limit, limit));
+    runtimeReads.set(key, { limit, since, readAt: now, settled });
     runtimeFailures.delete(key);
-    return response;
-  } catch (error) {
-    runtimeFailures.set(key, { failedAt: access.now(), error });
-    throw error;
+    return { limit, pending: !settled };
+  } catch {
+    runtimeFailures.set(key, now);
+    return { limit: null, pending: false };
   }
 }
+
+const sameLimit = (a: ModelLimit | null, b: ModelLimit | null) => a?.context === b?.context && a?.input === b?.input;
 
 async function fetchRuntimeModels(directory: string | null, access: RuntimeAccess): Promise<unknown> {
   const service = JSON.parse(readFileSync(access.servicePath, 'utf8')) as ServiceInfo;

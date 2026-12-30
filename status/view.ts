@@ -66,9 +66,9 @@ export function renderReport(root: HTMLElement, report: Report, state: ViewState
   const tone = percent >= ERROR_PERCENT ? 'error' : percent >= WARNING_PERCENT ? 'warning' : '';
   const shown = report.categories.filter((category) => category.tokens > 0 && category.id !== 'free');
   const { compaction } = report;
-  // Like /context: the room kept for compaction is not free to use.
+  // Like /context: the room past the compaction point is not free to use.
   const reserve = Math.min(compaction.buffer, Math.max(0, report.limit - report.total));
-  const freeTokens = Math.max(0, report.limit - report.total - reserve);
+  const freeTokens = report.categories.find((category) => category.id === 'free')?.tokens ?? 0;
 
   root.append(drawHeader(report, percent, tone, shown));
 
@@ -83,7 +83,7 @@ export function renderReport(root: HTMLElement, report: Report, state: ViewState
   if (reserve > 0) {
     const row = el('div', 'cx-row cx-row-free');
     row.append(el('span', 'cx-chevron'), swatch('reserve'), labelOf(m.category.reserve), ...numbers(reserve, report.limit));
-    if (report.compactionEstimated) row.title = m.compaction.reserveEstimated;
+    row.title = reserveTitle(report);
     legend.append(row);
   }
   root.append(legend);
@@ -103,7 +103,7 @@ export function renderReport(root: HTMLElement, report: Report, state: ViewState
     fact(m.facts.cacheRead, `${formatTokens(report.cacheRead)} (${formatPercent((report.cacheRead / report.total) * 100)})`),
     fact(m.facts.lastOutput, formatTokens(report.output)),
   );
-  footer.append(facts, el('div', 'cx-caption', m.estimateNote));
+  footer.append(facts, el('div', 'cx-caption', m.estimateNote(numberFormat.format(report.charsPerToken))));
   root.append(footer);
 }
 
@@ -153,7 +153,8 @@ function drawHeader(report: Report, percent: number, tone: string, shown: Catego
   meter.append(reserve, blocks, tick);
   header.append(meter);
 
-  const threshold = `${m.compaction.at(formatTokens(compaction.threshold))}${report.compactionEstimated ? ` ${m.compaction.estimated}` : ''}`;
+  const at = compaction.auto ? m.compaction.at(formatTokens(compaction.threshold)) : m.compaction.off(formatTokens(compaction.threshold));
+  const threshold = `${at}${report.compactionEstimated ? ` ${m.compaction.estimated}` : ''}`;
   const scale = el('div', 'cx-meter-scale');
   scale.append(el('span', 'cx-meter-threshold', threshold));
   header.append(scale);
@@ -170,6 +171,18 @@ function drawHeader(report: Report, percent: number, tone: string, shown: Catego
   return header;
 }
 
+/** What the unavailable end of the window is made of. */
+function reserveTitle({ compaction, compactionEstimated, limit, source }: Report): string {
+  const kept = compaction.inputLimit - compaction.threshold;
+  const outside = limit - compaction.inputLimit;
+  const estimated = source === 'claude-code' ? m.compaction.reserveEstimated : m.compaction.limitsEstimated;
+  return [
+    ...(kept > 0 ? [m.compaction.kept(formatTokens(kept))] : []),
+    ...(outside > 0 ? [m.compaction.outside(formatTokens(outside))] : []),
+    ...(compactionEstimated ? [estimated] : []),
+  ].join(' ');
+}
+
 /** The model, with its provider (or the harness) in front when the id does not carry it. */
 function modelChip(report: Report): HTMLElement {
   const model = report.model ?? '';
@@ -182,16 +195,17 @@ function modelChip(report: Report): HTMLElement {
   return chip;
 }
 
-/** Shown only once the threshold is reached: the next call will compact. */
+/** Shown only once the threshold is close enough for the next call to reach it. */
 function compactionPill(report: Report): HTMLElement {
   const pill = el('span', 'cx-pill');
-  if (report.total < report.compaction.threshold) {
+  const { near, threshold } = report.compaction;
+  if (!near) {
     pill.hidden = true;
     return pill;
   }
   pill.dataset.tone = 'warning';
-  pill.append(el('span', 'cx-pill-dot'), el('span', '', m.compaction.imminent));
-  pill.title = m.compaction.reached(formatTokens(report.compaction.threshold));
+  pill.append(el('span', 'cx-pill-dot'), el('span', '', m.compaction.near));
+  pill.title = report.total < threshold ? m.compaction.left(formatTokens(threshold - report.total), formatTokens(threshold)) : m.compaction.reached(formatTokens(threshold));
   return pill;
 }
 
@@ -209,7 +223,7 @@ function paintCachePill(node: HTMLElement, report: Report) {
   node.dataset.tone = cold ? 'warning' : 'success';
   node.replaceChildren(
     el('span', 'cx-pill-dot'),
-    el('span', '', cold ? m.cache.coldShort(formatTokens(report.total)) : m.cache.warmShort(formatDuration(ttlMs - elapsed), ttlKnown)),
+    el('span', '', cold ? m.cache.coldShort(formatTokens(report.total), ttlKnown) : m.cache.warmShort(formatDuration(ttlMs - elapsed), ttlKnown)),
   );
   node.title = cold ? m.cache.cold(formatDuration(elapsed), lifetime, formatTokens(report.total), ttlKnown) : m.cache.warm(formatDuration(ttlMs - elapsed), lifetime, ttlKnown);
 }

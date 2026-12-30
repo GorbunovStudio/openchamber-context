@@ -59,7 +59,7 @@ test('runtimeLimit asks the server with basic auth and the session directory', a
       return new Response(JSON.stringify(MODELS_RESPONSE));
     },
   };
-  assert.deepEqual(await runtimeLimit('openai', 'gpt-5', '/asked project', access), { context: 400_000, input: 272_000 });
+  assert.deepEqual(await runtimeLimit('openai', 'gpt-5', '/asked project', access), { limit: { context: 400_000, input: 272_000 }, pending: true });
   assert.deepEqual(requests, [
     {
       url: 'http://127.0.0.1:1/api/model?location[directory]=%2Fasked%20project',
@@ -68,24 +68,59 @@ test('runtimeLimit asks the server with basic auth and the session directory', a
   ]);
 });
 
-test('runtimeLimit keeps the model list for a minute, per directory', async () => {
-  let calls = 0;
-  let now = 0;
+/** A server whose answer the test changes between requests. */
+function changingServer() {
+  const server = { calls: 0, now: 0, limits: {} as Record<string, object> };
   const access: RuntimeAccess = {
     servicePath: serviceFile(),
-    now: () => now,
+    now: () => server.now,
     fetch: async () => {
-      calls += 1;
-      return new Response(JSON.stringify(MODELS_RESPONSE));
+      server.calls += 1;
+      return new Response(JSON.stringify({ data: Object.entries(server.limits).map(([id, limit]) => ({ id, providerID: 'openai', limit })) }));
     },
   };
-  await runtimeLimit('openai', 'gpt-5', '/cached', access);
-  now = 59_000;
-  await runtimeLimit('openai', 'gpt-5', '/cached', access);
-  assert.equal(calls, 1);
-  now = 61_000;
-  await runtimeLimit('openai', 'gpt-5', '/cached', access);
-  assert.equal(calls, 2);
+  return { server, access };
+}
+
+test('runtimeLimit asks again until the models of a new directory have settled', async () => {
+  const { server, access } = changingServer();
+  const read = () => runtimeLimit('openai', 'gpt-6.2-sol', '/cold', access);
+  assert.deepEqual(await read(), { limit: null, pending: true });
+  server.now = 1_500;
+  server.limits = { 'gpt-6.2-sol': { context: 628_000, input: 500_000 } };
+  assert.deepEqual(await read(), { limit: { context: 628_000, input: 500_000 }, pending: true });
+  server.now = 4_500;
+  server.limits = { 'gpt-6.2-sol': { context: 400_000, input: 272_000 } };
+  assert.deepEqual(await read(), { limit: { context: 400_000, input: 272_000 }, pending: false });
+});
+
+test('runtimeLimit keeps a settled answer for a minute, and trusts one that repeats it', async () => {
+  const { server, access } = changingServer();
+  const read = () => runtimeLimit('openai', 'gpt-5', '/settled', access);
+  server.limits = { 'gpt-5': { context: 400_000 } };
+  await read();
+  server.now = 5_000;
+  await read();
+  server.now = 64_000;
+  assert.equal((await read()).pending, false);
+  assert.equal(server.calls, 2);
+  server.now = 66_000;
+  assert.equal((await read()).pending, false);
+  assert.equal(server.calls, 3);
+  server.now = 130_000;
+  server.limits = {};
+  assert.deepEqual(await read(), { limit: null, pending: true });
+});
+
+test('runtimeLimit asks for an unknown model again after ten seconds', async () => {
+  const { server, access } = changingServer();
+  const read = () => runtimeLimit('openai', 'late', '/late', access);
+  await read();
+  server.now = 5_000;
+  assert.deepEqual(await read(), { limit: null, pending: false });
+  server.now = 16_000;
+  server.limits = { late: { context: 400_000 } };
+  assert.deepEqual((await read()).limit, { context: 400_000, input: null });
 });
 
 test('runtimeLimit returns null without a service file', async () => {
@@ -98,7 +133,7 @@ test('runtimeLimit returns null without a service file', async () => {
       return new Response('{}');
     },
   };
-  assert.equal(await runtimeLimit('openai', 'gpt-5', '/no-service', access), null);
+  assert.deepEqual(await runtimeLimit('openai', 'gpt-5', '/no-service', access), { limit: null, pending: false });
   assert.equal(called, false);
 });
 
@@ -112,7 +147,7 @@ test('runtimeLimit returns null when the server fails', async () => {
     async () => new Response('not json'),
   ];
   for (const [index, fetch] of failing.entries()) {
-    assert.equal(await runtimeLimit('openai', 'gpt-5', `/failing-${index}`, { servicePath, now: () => 0, fetch }), null);
+    assert.deepEqual(await runtimeLimit('openai', 'gpt-5', `/failing-${index}`, { servicePath, now: () => 0, fetch }), { limit: null, pending: false });
   }
 });
 
@@ -130,12 +165,12 @@ test('runtimeLimit does not ask a failing server again for ten seconds', async (
       return fetch(...args);
     },
   };
-  assert.equal(await runtimeLimit('openai', 'gpt-5', '/unanswered', access), null);
+  assert.deepEqual(await runtimeLimit('openai', 'gpt-5', '/unanswered', access), { limit: null, pending: false });
   now = 9_000;
   fetch = answering(MODELS_RESPONSE);
-  assert.equal(await runtimeLimit('openai', 'gpt-5', '/unanswered', access), null);
+  assert.deepEqual(await runtimeLimit('openai', 'gpt-5', '/unanswered', access), { limit: null, pending: false });
   assert.equal(calls, 1);
   now = 11_000;
-  assert.deepEqual(await runtimeLimit('openai', 'gpt-5', '/unanswered', access), { context: 400_000, input: 272_000 });
+  assert.deepEqual(await runtimeLimit('openai', 'gpt-5', '/unanswered', access), { limit: { context: 400_000, input: 272_000 }, pending: true });
   assert.equal(calls, 2);
 });

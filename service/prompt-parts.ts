@@ -70,9 +70,9 @@ const BLOCK_KEYS: Record<string, string> = { 'core/environment': 'environment', 
  * A block split into what it lists: one skill, MCP server, instruction file or tool namespace each.
  * Blocks are stored as JSON: count the text in them, not the quotes and keys around it.
  */
-function blockItems(key: string, value: string): PromptItem[] {
+export function blockItems(key: string, value: string): PromptItem[] {
   const whole = (chars: number): PromptItem[] => [
-    BLOCK_KEYS[key] ? { label: BLOCK_KEYS[key], translate: true, key, chars } : { label: blockLabel(key), key, chars },
+    BLOCK_KEYS[key] ? { label: BLOCK_KEYS[key], translate: true, key, chars } : { label: blockLabel(key), key, fixed: true, chars },
   ];
   let data: unknown;
   try {
@@ -80,12 +80,30 @@ function blockItems(key: string, value: string): PromptItem[] {
   } catch {
     return whole(value.length);
   }
+  if (key === 'core/codemode' && Array.isArray((data as CodeModeCatalog | null)?.blocks)) return catalogItems(data as Required<CodeModeCatalog>);
   const list = Array.isArray(data) ? data : key === 'core/codemode' ? (data as { namespaces?: unknown[] }).namespaces : null;
   if (!Array.isArray(list)) return whole(stringChars(data));
   return list.map((item, index) => {
     const label = itemLabel(item) ?? `${blockLabel(key)} ${index + 1}`;
     return { label, key: itemKey(item) ?? label, chars: stringChars(item) };
   });
+}
+
+type CodeModeCatalog = { header?: string; blocks?: { path?: string[]; text?: string }[] };
+
+/** The catalog as current OpenCode versions store it: lines of text, each under the namespace it belongs to. */
+function catalogItems({ header, blocks }: Required<CodeModeCatalog>): PromptItem[] {
+  const namespaces = new Map<string, number>();
+  let introduction = stringChars(header);
+  for (const { path, text } of blocks) {
+    const namespace = path?.[0];
+    if (namespace) namespaces.set(namespace, (namespaces.get(namespace) ?? 0) + stringChars(text));
+    else introduction += stringChars(text);
+  }
+  return [
+    { label: 'introduction', translate: true, key: 'core/codemode', fixed: true, chars: introduction },
+    ...[...namespaces].map(([name, chars]) => ({ label: name, key: name, chars })),
+  ];
 }
 
 /** The name a call uses for the item: a skill's id, an MCP server, a tool namespace. */
