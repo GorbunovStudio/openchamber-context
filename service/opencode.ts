@@ -18,7 +18,7 @@ type ToolState = {
   input?: unknown;
   content?: { type?: string; text?: string }[];
   error?: { message?: string };
-  metadata?: { toolCalls?: { tool?: string }[] };
+  metadata?: { toolCalls?: { tool?: string; input?: unknown }[] };
 };
 type Content = { type?: string; text?: string; name?: string; state?: ToolState };
 type MessageData = {
@@ -104,7 +104,7 @@ function readCurrent(db: Database, sessionId: string): StoredSession | null {
     if (type !== 'assistant') continue;
     for (const { type: kind, name, state } of data.content ?? []) {
       if (kind !== 'tool') continue;
-      recordCall(used, name ?? 'tool', toInput(state?.input), (state?.metadata?.toolCalls ?? []).flatMap(({ tool }) => tool ?? []));
+      recordCall(used, name ?? 'tool', toInput(state?.input), scriptCalls(state)?.map(({ tool }) => tool));
     }
     const turn = data.tokens ? toTurn(data.tokens) : null;
     if (!turn || turn.context === 0) continue;
@@ -201,14 +201,22 @@ function addMessage(contents: Contents, { type, data }: Message, kept: boolean) 
         messageChars.toolCalls += JSON.stringify(input).length;
         const output = part.state?.content ?? [];
         const chars = textChars(output) + (part.state?.error?.message?.length ?? 0);
+        const reached = scriptCalls(part.state);
         toolCalls.push({
           tool: part.name ?? 'tool',
           input,
+          ...(reached ? { reached } : {}),
           output: kept ? { chars: Math.min(chars, KEPT_OUTPUT_CHARS), images: 0 } : { chars, images: output.filter((item) => item.type === 'file').length },
         });
       }
     }
   }
+}
+
+/** What a Code Mode script called, once it finished: until then the record is partial. */
+function scriptCalls(state: ToolState | undefined): ToolCall['reached'] {
+  if (state?.status !== 'completed' && state?.status !== 'error') return undefined;
+  return state.metadata?.toolCalls?.map(({ tool, input }) => ({ tool: tool ?? 'tool', input: toInput(input) }));
 }
 
 const textChars = (items: { text?: string }[] | undefined) => (items ?? []).reduce((total, { text }) => total + (text?.length ?? 0), 0);

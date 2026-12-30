@@ -49,6 +49,71 @@ function parseJsonc(text) {
   return JSON.parse(bare.replace(/("(?:\\.|[^"\\])*")|,(?=\s*[}\]])/g, (_, string) => string ?? ""));
 }
 
+// service/used-names.ts
+var emptyUsedNames = () => ({ skills: new Set, tools: new Set, namespaces: new Set });
+var SCRIPT_REACH = /\btools\s*(?:\??\.\s*([A-Za-z_$][\w$]*)|(?:\?\.)?\s*\[\s*(["'`])(.+?)\2\s*\])/g;
+function recordCall(used, tool, input, scriptCalls) {
+  used.tools.add(tool);
+  if (tool.toLowerCase() === "skill") {
+    for (const key of ["id", "name", "skill"])
+      if (typeof input[key] === "string")
+        used.skills.add(input[key]);
+  }
+  if (scriptCalls) {
+    for (const path of scriptCalls)
+      used.namespaces.add(path.split(".")[0]);
+  } else if (typeof input.code === "string") {
+    for (const match of input.code.matchAll(SCRIPT_REACH))
+      used.namespaces.add(match[1] ?? match[3]);
+  }
+}
+var callName = (server) => server.replace(/[^a-zA-Z0-9_-]/g, "_");
+function isUsed(part, { key, single }, used) {
+  if (part === "skills")
+    return used.skills.has(key);
+  const name = callName(key);
+  if (used.namespaces.has(key) || used.namespaces.has(name))
+    return true;
+  if (single)
+    return used.tools.has(name);
+  return [...used.tools].some((tool) => tool === name || tool.startsWith(`${name}_`) || tool.startsWith(`mcp__${name}__`));
+}
+
+// service/describe.ts
+var MAX_CHARS = 200;
+var TARGET_KEYS = ["filePath", "file_path", "path", "url", "query", "name", "id", "description"];
+var SETUP_LINE = /^(?:#|(?:cd|set|export)\s|\w+=\S*$)/;
+var LEADING_CD = /^cd\s+(?:"[^"]*"|'[^']*'|[^\s;&]+)\s*(?:&&|;)\s*/;
+function describe({ input, reached }) {
+  const text = reached?.length ? [...new Set(reached.map((call) => `${call.tool} ${target(call.input)}`.trim()))].join(", ") : target(input);
+  return text.length > MAX_CHARS ? `${text.slice(0, MAX_CHARS - 1)}…` : text;
+}
+function target(input) {
+  const text = (key) => typeof input[key] === "string" ? input[key].trim() : "";
+  if (text("command"))
+    return firstLine(text("description")) || commandLine(text("command"));
+  if (text("code"))
+    return scriptLine(text("code"));
+  if (text("pattern"))
+    return [text("pattern"), text("path")].filter(Boolean).join(" · ");
+  const key = TARGET_KEYS.find(text) ?? Object.keys(input).find(text);
+  if (!key)
+    return "";
+  return typeof input.offset === "number" ? `${firstLine(text(key))}:${input.offset}` : firstLine(text(key));
+}
+var firstLine = (text) => text.split(`
+`)[0];
+var linesOf = (text) => text.split(`
+`).map((line) => line.trim()).filter(Boolean);
+function commandLine(command) {
+  const lines = linesOf(command).map((line) => line.replace(LEADING_CD, ""));
+  return lines.find((line) => !SETUP_LINE.test(line)) ?? lines[0];
+}
+function scriptLine(code) {
+  const lines = linesOf(code);
+  return lines.find((line) => line.search(SCRIPT_REACH) >= 0) ?? lines[0];
+}
+
 // service/estimate.ts
 var CLAUDE_RATIO = { charsPerToken: 2.5, tokensPerImage: 1500 };
 var DEFAULT_RATIO = { charsPerToken: 4, tokensPerImage: 750 };
@@ -168,33 +233,6 @@ function catalogLimit(providerID, modelID) {
   return toModelLimit(catalog[providerID]?.models?.[modelID]?.limit);
 }
 
-// service/used-names.ts
-var emptyUsedNames = () => ({ skills: new Set, tools: new Set, namespaces: new Set });
-var SCRIPT_REACH = /\btools\s*(?:\??\.\s*([A-Za-z_$][\w$]*)|(?:\?\.)?\s*\[\s*(["'`])(.+?)\2\s*\])/g;
-function recordCall(used, tool, input, scriptCalls = []) {
-  used.tools.add(tool);
-  if (tool.toLowerCase() === "skill") {
-    for (const key of ["id", "name", "skill"])
-      if (typeof input[key] === "string")
-        used.skills.add(input[key]);
-  }
-  for (const path of scriptCalls)
-    used.namespaces.add(path.split(".")[0]);
-  if (typeof input.code === "string") {
-    for (const match of input.code.matchAll(SCRIPT_REACH))
-      used.namespaces.add(match[1] ?? match[3]);
-  }
-}
-var callName = (server) => server.replace(/[^a-zA-Z0-9_-]/g, "_");
-function isUsed(part, key, used) {
-  if (part === "skills")
-    return used.skills.has(key);
-  const name = callName(key);
-  if (used.namespaces.has(key) || used.namespaces.has(name))
-    return true;
-  return [...used.tools].some((tool) => tool === name || tool.startsWith(`${name}_`) || tool.startsWith(`mcp__${name}__`));
-}
-
 // service/breakdown.ts
 var HISTORY_POINTS = 40;
 var TOP_CONTRIBUTORS = 5;
@@ -219,19 +257,22 @@ function buildReport(usage, promptParts, subagents, host) {
   const { tokens: limit, estimated: limitEstimated } = contextLimit(usage, model, host.limit);
   const total = last.context;
   const systemUsed = clamp(first.context - estimateTokens(usage.firstCallMessages, ratio), total);
+  const charsToTokens = (chars) => estimateTokens({ chars, images: 0 }, ratio);
+  const promptChars = promptParts.flatMap((part) => part.items).reduce((chars, item) => chars + item.chars, 0);
+  const promptScale = fit(charsToTokens(promptChars), systemUsed);
   let prompt = systemUsed;
   const parts = [];
   for (const id of PART_ORDER) {
     const part = promptParts.find((candidate) => candidate.id === id);
     if (!part)
       continue;
-    const entries = part.items.map(({ label, translate, key, fixed, chars }) => ({
+    const entries = part.items.map(({ label, translate, key, fixed, single, chars }) => ({
       label,
       ...translate ? { translate } : {},
       size: chars,
-      ...USABLE_PARTS.includes(id) && !fixed ? { calls: isUsed(id, key, usage.used) ? 1 : 0 } : {}
+      ...USABLE_PARTS.includes(id) && !fixed ? { calls: isUsed(id, { key, single }, usage.used) ? 1 : 0 } : {}
     }));
-    const tokens = clamp(estimateTokens({ chars: sum(entries), images: 0 }, ratio), prompt);
+    const tokens = clamp(Math.round(charsToTokens(sum(entries)) * promptScale), prompt);
     if (tokens === 0)
       continue;
     parts.push({ id, tokens, items: split(tokens, entries, USABLE_PARTS.includes(id)) });
@@ -241,12 +282,14 @@ function buildReport(usage, promptParts, subagents, host) {
   for (const call of usage.toolCalls)
     toolsByName.set(call.tool, (toolsByName.get(call.tool) ?? 0) + estimateTokens(call.output, ratio));
   const toolEntries = [...toolsByName].map(([label, size]) => ({ label, size }));
-  const tools = clamp(sum(toolEntries), total - systemUsed);
   const messageEntries = MESSAGE_KINDS.map((kind) => ({ label: kind, translate: true, size: usage.messageChars[kind] }));
-  const messages = Math.max(0, total - systemUsed - tools);
+  const conversation = total - systemUsed;
+  const toolScale = fit(sum(toolEntries) + charsToTokens(sum(messageEntries)), conversation);
+  const tools = clamp(Math.round(sum(toolEntries) * toolScale), conversation);
+  const messages = conversation - tools;
   const unused = parts.flatMap((part) => (part.items ?? []).filter((item) => item.calls === 0).map((item) => ({ category: part.id, label: item.label, tokens: item.tokens })));
   const contributors = [
-    ...usage.toolCalls.map((call) => ({ label: call.tool, detail: describe(call.input), category: "tools", tokens: Math.min(estimateTokens(call.output, ratio), tools) })),
+    ...usage.toolCalls.map((call) => ({ label: call.tool, detail: describe(call), category: "tools", tokens: Math.round(estimateTokens(call.output, ratio) * toolScale) })),
     ...parts.flatMap((part) => (part.items ?? []).map((item) => ({ label: item.label, ...item.translate ? { translate: item.translate } : {}, detail: "", category: part.id, tokens: item.tokens })))
   ].sort((a, b) => b.tokens - a.tokens).slice(0, TOP_CONTRIBUTORS);
   const window = compactionWindow({ context: limit, input: usage.inputLimit }) ?? limit;
@@ -275,7 +318,7 @@ function buildReport(usage, promptParts, subagents, host) {
     history: usage.turns.slice(-HISTORY_POINTS).map((turn) => turn.context),
     compaction: { auto, threshold, inputLimit: window, buffer: limit - threshold, growth, near },
     cache: { lastTurnAt: usage.lastTurnAt, ttlMs: usage.cacheTtlMs ?? (claude && usage.source === "opencode" ? OPENCODE_CLAUDE_CACHE_TTL_MS : DEFAULT_CACHE_TTL_MS), ttlKnown: usage.cacheTtlMs !== null },
-    compactionEstimated: usage.source === "claude-code" || limitEstimated || !limitsGiven,
+    compactionEstimated: usage.source === "claude-code" || limitEstimated || usage.limitPending || !limitsGiven,
     charsPerToken: ratio.charsPerToken,
     contributors,
     unused,
@@ -289,17 +332,6 @@ function averageGrowth(turns) {
     return null;
   return Math.round(deltas.reduce((total, delta) => total + delta, 0) / deltas.length);
 }
-function describe(input) {
-  for (const key of ["filePath", "file_path", "path", "command", "url", "pattern", "query", "name", "id", "description", "code"]) {
-    const value = input[key];
-    if (typeof value === "string" && value.trim()) {
-      const line = value.trim().split(`
-`)[0];
-      return line.length > 80 ? `${line.slice(0, 79)}…` : line;
-    }
-  }
-  return "";
-}
 var sum = (entries) => entries.reduce((total, entry) => total + entry.size, 0);
 function split(tokens, entries, keepSingle = false) {
   const whole = sum(entries);
@@ -312,6 +344,7 @@ function split(tokens, entries, keepSingle = false) {
     ...calls === undefined ? {} : { calls }
   })).filter((item) => item.tokens > 0).sort((a, b) => b.tokens - a.tokens);
 }
+var fit = (estimate, measured) => estimate > measured ? measured / estimate : 1;
 var clamp = (value, max) => Math.max(0, Math.min(value, max));
 
 // service/claude-code.ts
@@ -403,7 +436,7 @@ function readCurrent(db, sessionId) {
     for (const { type: kind, name, state } of data.content ?? []) {
       if (kind !== "tool")
         continue;
-      recordCall(used, name ?? "tool", toInput(state?.input), (state?.metadata?.toolCalls ?? []).flatMap(({ tool }) => tool ?? []));
+      recordCall(used, name ?? "tool", toInput(state?.input), scriptCalls(state)?.map(({ tool }) => tool));
     }
     const turn = data.tokens ? toTurn(data.tokens) : null;
     if (!turn || turn.context === 0)
@@ -488,14 +521,21 @@ function addMessage(contents, { type, data }, kept) {
         messageChars.toolCalls += JSON.stringify(input).length;
         const output = part.state?.content ?? [];
         const chars = textChars(output) + (part.state?.error?.message?.length ?? 0);
+        const reached = scriptCalls(part.state);
         toolCalls.push({
           tool: part.name ?? "tool",
           input,
+          ...reached ? { reached } : {},
           output: kept ? { chars: Math.min(chars, KEPT_OUTPUT_CHARS), images: 0 } : { chars, images: output.filter((item) => item.type === "file").length }
         });
       }
     }
   }
+}
+function scriptCalls(state) {
+  if (state?.status !== "completed" && state?.status !== "error")
+    return;
+  return state.metadata?.toolCalls?.map(({ tool, input }) => ({ tool: tool ?? "tool", input: toInput(input) }));
 }
 var textChars = (items) => (items ?? []).reduce((total, { text }) => total + (text?.length ?? 0), 0);
 function sizeOf({ toolCalls, messageChars, userImages }) {
@@ -869,16 +909,18 @@ function blockItems(key, value) {
 function catalogItems({ header, blocks }) {
   const namespaces = new Map;
   let introduction = stringChars(header);
-  for (const { path, text } of blocks) {
-    const namespace = path?.[0];
-    if (namespace)
-      namespaces.set(namespace, (namespaces.get(namespace) ?? 0) + stringChars(text));
-    else
+  for (const { _tag, path, text } of blocks) {
+    const name = path?.[0];
+    if (!name) {
       introduction += stringChars(text);
+      continue;
+    }
+    const item = namespaces.get(name) ?? { label: name, key: name, ...path.length === 1 && _tag !== "namespace" ? { single: true } : {}, chars: 0 };
+    namespaces.set(name, { ...item, chars: item.chars + stringChars(text) });
   }
   return [
     { label: "introduction", translate: true, key: "core/codemode", fixed: true, chars: introduction },
-    ...[...namespaces].map(([name, chars]) => ({ label: name, key: name, chars }))
+    ...namespaces.values()
   ];
 }
 function itemKey(item) {

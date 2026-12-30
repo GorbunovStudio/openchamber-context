@@ -63,7 +63,7 @@ test('a compaction leaves its summary and a shortened end, but what was used sta
     ]),
     SESSION,
   )!;
-  assert.deepEqual(session.toolCalls, [{ tool: 'execute', input: { code: 'run()' }, output: { chars: 1_250, images: 0 } }]);
+  assert.deepEqual(session.toolCalls, [{ tool: 'execute', input: { code: 'run()' }, reached: [{ tool: 'slack.read', input: {} }], output: { chars: 1_250, images: 0 } }]);
   assert.equal(session.messageChars.text, 'summary'.length);
   assert.equal(session.messageChars.reasoning, 0);
   assert.equal(session.compactedSinceLastTurn, false);

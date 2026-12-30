@@ -90,12 +90,17 @@ test('compaction is near once a call like the last ones would reach the threshol
 
 test("the host's window comes first, and a server that disagrees makes it an estimate", () => {
   const host = { model: null, limit: 400_000 };
-  const agreed = okReport({ catalogLimit: 400_000, inputLimit: 272_000, limitPending: true }, host);
+  const agreed = okReport({ catalogLimit: 400_000, inputLimit: 272_000 }, host);
   assert.deepEqual([agreed.limit, agreed.limitEstimated, agreed.compactionEstimated], [400_000, false, false]);
   const disagreed = okReport({ catalogLimit: 628_000, inputLimit: 500_000 }, host);
   assert.deepEqual([disagreed.limit, disagreed.limitEstimated, disagreed.compactionEstimated], [400_000, true, true]);
   const alone = okReport({ catalogLimit: null, limitSource: null }, host);
   assert.deepEqual([alone.limit, alone.limitEstimated, alone.compactionEstimated], [400_000, false, true]);
+});
+
+test('an input limit the server may still change leaves the confirmed window alone', () => {
+  const report = okReport({ catalogLimit: 400_000, inputLimit: 272_000, limitPending: true }, { model: null, limit: 400_000 });
+  assert.deepEqual([report.limitEstimated, report.compactionEstimated], [false, true]);
 });
 
 test('limits the server may still change, or that ignore the config, are estimated', () => {
@@ -135,11 +140,35 @@ test('unused lists what no call named, and never the text no call can name', () 
   recordCall(used, 'execute', { code: 'return 1' }, ['acme-crm_io.flows_get']);
   recordCall(used, 'execute', { code: 'await tools["exa-ai"].search({}); await tools.slack.read()' });
   recordCall(used, 'graylog_fetch', {});
+  // Mentioned, never called: the record of a finished script says so, even when it is empty.
+  recordCall(used, 'execute', { code: 'if (tools["acme-docs"]) return search({})' }, ['search']);
+  recordCall(used, 'execute', { code: 'return typeof tools.storyblok' }, []);
+  recordCall(used, 'openchamber_render', {});
   const item = (key: string) => ({ label: key, key, chars: 400 });
   const { unused } = okReport({ used }, NO_HOST, [
     { id: 'skills', items: [item('redmine'), item('pdf')] },
-    { id: 'mcp', items: ['acme-crm.io', 'exa-ai', 'slack', 'graylog', 'storyblok'].map(item) },
-    { id: 'codemode', items: [{ ...item('introduction'), fixed: true }, item('acme-crm_io'), item('browse')] },
+    { id: 'mcp', items: ['acme-crm.io', 'exa-ai', 'slack', 'graylog', 'storyblok', 'acme-docs'].map(item) },
+    { id: 'codemode', items: [{ ...item('introduction'), fixed: true }, item('acme-crm_io'), item('browse'), { ...item('openchamber'), single: true }] },
   ]);
-  assert.deepEqual(unused.map(({ label }) => label), ['pdf', 'storyblok', 'browse']);
+  assert.deepEqual(unused.map(({ label }) => label), ['pdf', 'storyblok', 'acme-docs', 'browse', 'openchamber']);
+});
+
+test('estimates above what was measured shrink together and hide nothing', () => {
+  const part = (id: 'skills' | 'environment', chars: number): PromptPart => ({ id, items: [{ label: id, key: id, chars }] });
+  const report = okReport(
+    {
+      model: 'cliproxy-claude/claude-opus-5-6',
+      turns: [{ context: 10_000, output: 0, cacheRead: 0 }, { context: 50_000, output: 0, cacheRead: 0 }],
+      // 60,000 tokens of text and images for tools, 20,000 for messages, in 40,000 measured.
+      toolCalls: [
+        { tool: 'read', input: {}, output: { chars: 75_000, images: 0 } },
+        { tool: 'browse', input: {}, output: { chars: 0, images: 20 } },
+      ],
+      messageChars: { user: 50_000, notices: 0, text: 0, reasoning: 0, toolCalls: 0 },
+    },
+    NO_HOST,
+    [part('skills', 45_000), part('environment', 5_000)],
+  );
+  assert.deepEqual(['skills', 'environment', 'tools', 'messages'].map((id) => tokensOf(report, id)), [9_000, 1_000, 30_000, 10_000]);
+  assert.deepEqual(report.contributors.slice(0, 2).map(({ tokens }) => tokens), [15_000, 15_000]);
 });

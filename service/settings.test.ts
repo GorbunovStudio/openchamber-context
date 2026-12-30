@@ -30,6 +30,6 @@ test('the Code Mode catalog is split by namespace, apart from its introduction',
   assert.deepEqual(blockItems('core/codemode', JSON.stringify(catalog)), [
     { label: 'introduction', translate: true, key: 'core/codemode', fixed: true, chars: 5 },
     { label: 'opencode', key: 'opencode', chars: 6 },
-    { label: 'classify', key: 'classify', chars: 1 },
+    { label: 'classify', key: 'classify', single: true, chars: 1 },
   ]);
 });

@@ -89,20 +89,24 @@ export function blockItems(key: string, value: string): PromptItem[] {
   });
 }
 
-type CodeModeCatalog = { header?: string; blocks?: { path?: string[]; text?: string }[] };
+type CodeModeCatalog = { header?: string; blocks?: { _tag?: string; path?: string[]; text?: string }[] };
 
 /** The catalog as current OpenCode versions store it: lines of text, each under the namespace it belongs to. */
 function catalogItems({ header, blocks }: Required<CodeModeCatalog>): PromptItem[] {
-  const namespaces = new Map<string, number>();
+  const namespaces = new Map<string, PromptItem>();
   let introduction = stringChars(header);
-  for (const { path, text } of blocks) {
-    const namespace = path?.[0];
-    if (namespace) namespaces.set(namespace, (namespaces.get(namespace) ?? 0) + stringChars(text));
-    else introduction += stringChars(text);
+  for (const { _tag, path, text } of blocks) {
+    const name = path?.[0];
+    if (!name) {
+      introduction += stringChars(text);
+      continue;
+    }
+    const item = namespaces.get(name) ?? { label: name, key: name, ...(path.length === 1 && _tag !== 'namespace' ? { single: true } : {}), chars: 0 };
+    namespaces.set(name, { ...item, chars: item.chars + stringChars(text) });
   }
   return [
     { label: 'introduction', translate: true, key: 'core/codemode', fixed: true, chars: introduction },
-    ...[...namespaces].map(([name, chars]) => ({ label: name, key: name, chars })),
+    ...namespaces.values(),
   ];
 }
 

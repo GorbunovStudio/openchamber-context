@@ -102,7 +102,7 @@ The service returns ids and names (skills, tools), subagent titles, and for the 
 
 ## Limits
 
-- Only the total is exact. Everything else is estimated at 2.5 characters per token for Claude models and 4 for the others, plus a flat 1,500 or 750 tokens per image a tool returned; the items under *Messages* are a proportional split.
+- Only the total is exact. Everything else is estimated at 2.5 characters per token for Claude models and 4 for the others, plus a flat 1,500 or 750 tokens per image a tool returned; the items under *Messages* are a proportional split. Estimates that add up to more than was measured are scaled down together.
 - *Free* is the room left before compaction. *Unavailable* is the rest of the window: what the compaction setting keeps free, and what lies beyond the model's input limit.
 - The compaction point is where OpenCode starts to compact, but it also counts the last reply and what follows it, so compaction can come a little before the total reaches it.
 - *System and tool definitions* is a remainder: tool schemas are stored nowhere.
@@ -139,6 +139,7 @@ service/compaction.ts    compaction settings
 service/model-limits.ts  model limits from the running OpenCode server, then models.json
 service/limits.ts        model window size, host first
 service/estimate.ts      tokens from characters and images
+service/describe.ts      what a tool call touched, for the largest items
 service/used-names.ts    skills, servers and namespaces the session used
 service/breakdown.ts     report: categories, contributors, cache, unused items
 docs/screenshots/        README screenshots

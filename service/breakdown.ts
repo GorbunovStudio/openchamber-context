@@ -1,5 +1,6 @@
 import { bufferTokens } from './compaction.ts';
 import type { CompactionSettings } from './compaction.ts';
+import { describe } from './describe.ts';
 import { estimateTokens, isClaude, tokenRatio } from './estimate.ts';
 import type { Size } from './estimate.ts';
 import { contextLimit } from './limits.ts';
@@ -14,17 +15,17 @@ export type Turn = { context: number; output: number; cacheRead: number };
 
 /**
  * A measured piece of the system prompt. `key` is what a call names it by (a skill id, an MCP server);
- * `fixed` marks text no call can name, such as the introduction of a catalog.
+ * `fixed` marks text no call can name, such as the introduction of a catalog, and `single` a tool listed on its own.
  */
 export type PromptPartId = 'agent' | 'instructions' | 'skills' | 'mcp' | 'codemode' | 'openchamber' | 'environment' | 'other';
-export type PromptItem = { label: string; translate?: true; key: string; fixed?: true; chars: number };
+export type PromptItem = { label: string; translate?: true; key: string; fixed?: true; single?: true; chars: number };
 export type PromptPart = { id: PromptPartId; items: PromptItem[] };
 
 /** What the conversation itself is made of, in characters. */
 export type MessageKind = 'user' | 'notices' | 'text' | 'reasoning' | 'toolCalls';
 
-/** One tool call still in the context. `input` is the raw arguments, to see what it touched. */
-export type ToolCall = { tool: string; input: Record<string, unknown>; output: Size };
+/** One tool call still in the context. `input` is the raw arguments, to see what it touched; `reached` what a script called. */
+export type ToolCall = { tool: string; input: Record<string, unknown>; reached?: { tool: string; input: Record<string, unknown> }[]; output: Size };
 
 /** What a source read from disk for one session. */
 export type SessionUsage = {
@@ -142,19 +143,23 @@ export function buildReport(usage: SessionUsage, promptParts: PromptPart[], suba
   const total = last.context;
   // The first call carries the whole system prompt and the first messages, nothing else.
   const systemUsed = clamp(first.context - estimateTokens(usage.firstCallMessages, ratio), total);
+  const charsToTokens = (chars: number) => estimateTokens({ chars, images: 0 }, ratio);
+  // Estimates can add up to more than was measured: all of them then shrink alike, so none hides another.
+  const promptChars = promptParts.flatMap((part) => part.items).reduce((chars, item) => chars + item.chars, 0);
+  const promptScale = fit(charsToTokens(promptChars), systemUsed);
   let prompt = systemUsed;
 
   const parts: Category[] = [];
   for (const id of PART_ORDER) {
     const part = promptParts.find((candidate) => candidate.id === id);
     if (!part) continue;
-    const entries: Entry[] = part.items.map(({ label, translate, key, fixed, chars }) => ({
+    const entries: Entry[] = part.items.map(({ label, translate, key, fixed, single, chars }) => ({
       label,
       ...(translate ? { translate } : {}),
       size: chars,
-      ...(USABLE_PARTS.includes(id) && !fixed ? { calls: isUsed(id, key, usage.used) ? 1 : 0 } : {}),
+      ...(USABLE_PARTS.includes(id) && !fixed ? { calls: isUsed(id, { key, single }, usage.used) ? 1 : 0 } : {}),
     }));
-    const tokens = clamp(estimateTokens({ chars: sum(entries), images: 0 }, ratio), prompt);
+    const tokens = clamp(Math.round(charsToTokens(sum(entries)) * promptScale), prompt);
     if (tokens === 0) continue;
     parts.push({ id, tokens, items: split(tokens, entries, USABLE_PARTS.includes(id)) });
     prompt -= tokens;
@@ -163,9 +168,11 @@ export function buildReport(usage: SessionUsage, promptParts: PromptPart[], suba
   const toolsByName = new Map<string, number>();
   for (const call of usage.toolCalls) toolsByName.set(call.tool, (toolsByName.get(call.tool) ?? 0) + estimateTokens(call.output, ratio));
   const toolEntries = [...toolsByName].map(([label, size]) => ({ label, size }));
-  const tools = clamp(sum(toolEntries), total - systemUsed);
   const messageEntries: Entry[] = MESSAGE_KINDS.map((kind) => ({ label: kind, translate: true, size: usage.messageChars[kind] }));
-  const messages = Math.max(0, total - systemUsed - tools);
+  const conversation = total - systemUsed;
+  const toolScale = fit(sum(toolEntries) + charsToTokens(sum(messageEntries)), conversation);
+  const tools = clamp(Math.round(sum(toolEntries) * toolScale), conversation);
+  const messages = conversation - tools;
 
   const unused = parts.flatMap((part) =>
     (part.items ?? []).filter((item) => item.calls === 0).map((item) => ({ category: part.id, label: item.label, tokens: item.tokens })),
@@ -173,7 +180,7 @@ export function buildReport(usage: SessionUsage, promptParts: PromptPart[], suba
 
   // The largest single things in the context: one tool output, one prompt item.
   const contributors: Contributor[] = [
-    ...usage.toolCalls.map((call) => ({ label: call.tool, detail: describe(call.input), category: 'tools' as const, tokens: Math.min(estimateTokens(call.output, ratio), tools) })),
+    ...usage.toolCalls.map((call) => ({ label: call.tool, detail: describe(call), category: 'tools' as const, tokens: Math.round(estimateTokens(call.output, ratio) * toolScale) })),
     ...parts.flatMap((part) =>
       (part.items ?? []).map((item) => ({ label: item.label, ...(item.translate ? { translate: item.translate } : {}), detail: '', category: part.id, tokens: item.tokens })),
     ),
@@ -210,7 +217,7 @@ export function buildReport(usage: SessionUsage, promptParts: PromptPart[], suba
     history: usage.turns.slice(-HISTORY_POINTS).map((turn) => turn.context),
     compaction: { auto, threshold, inputLimit: window, buffer: limit - threshold, growth, near },
     cache: { lastTurnAt: usage.lastTurnAt, ttlMs: usage.cacheTtlMs ?? (claude && usage.source === 'opencode' ? OPENCODE_CLAUDE_CACHE_TTL_MS : DEFAULT_CACHE_TTL_MS), ttlKnown: usage.cacheTtlMs !== null },
-    compactionEstimated: usage.source === 'claude-code' || limitEstimated || !limitsGiven,
+    compactionEstimated: usage.source === 'claude-code' || limitEstimated || usage.limitPending || !limitsGiven,
     charsPerToken: ratio.charsPerToken,
     contributors,
     unused,
@@ -224,18 +231,6 @@ function averageGrowth(turns: Turn[]): number | null {
   const deltas = recent.slice(1).map((turn, index) => turn.context - recent[index]!.context).filter((delta) => delta > 0);
   if (deltas.length === 0) return null;
   return Math.round(deltas.reduce((total, delta) => total + delta, 0) / deltas.length);
-}
-
-/** What a call touched, in a few words: a path, a command, an address. */
-function describe(input: Record<string, unknown>): string {
-  for (const key of ['filePath', 'file_path', 'path', 'command', 'url', 'pattern', 'query', 'name', 'id', 'description', 'code']) {
-    const value = input[key];
-    if (typeof value === 'string' && value.trim()) {
-      const line = value.trim().split('\n')[0]!;
-      return line.length > 80 ? `${line.slice(0, 79)}…` : line;
-    }
-  }
-  return '';
 }
 
 const sum = (entries: Entry[]) => entries.reduce((total, entry) => total + entry.size, 0);
@@ -255,4 +250,6 @@ function split(tokens: number, entries: Entry[], keepSingle = false): CategoryIt
     .sort((a, b) => b.tokens - a.tokens);
 }
 
+/** What to multiply an estimate by so that it stays within what was measured. */
+const fit = (estimate: number, measured: number) => (estimate > measured ? measured / estimate : 1);
 const clamp = (value: number, max: number) => Math.max(0, Math.min(value, max));
