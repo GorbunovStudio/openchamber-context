@@ -9,7 +9,7 @@ type ChildRow = { id: string; title: string | null; agent: string | null; model:
  * The latest sessions this one started (OpenCode's `parent_id`), largest first, with what each one
  * processed: every call's context plus its answer, the tokens it was billed for.
  */
-export async function readSubagents(sessionId: string, readUsage: (id: string) => Promise<SessionUsage | null>): Promise<Subagent[]> {
+export async function readSubagents(sessionId: string, readTurns: (id: string) => Promise<Pick<SessionUsage, 'model' | 'turns'> | null>): Promise<Subagent[]> {
   const db = await openDatabase().catch(() => null);
   if (!db) return [];
   let children: ChildRow[];
@@ -25,7 +25,7 @@ export async function readSubagents(sessionId: string, readUsage: (id: string) =
 
   const subagents: Subagent[] = [];
   for (const child of children) {
-    const usage = await readUsage(child.id).catch(() => null);
+    const usage = await readTurns(child.id).catch(() => null);
     const turns = usage?.turns ?? [];
     subagents.push({
       id: child.id,

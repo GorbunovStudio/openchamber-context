@@ -3,14 +3,14 @@ import http from 'node:http';
 import { buildReport } from './breakdown.ts';
 import type { ContextReport, NotFoundReason, SessionUsage } from './breakdown.ts';
 import { readClaudeCodeSession } from './claude-code.ts';
-import { OpenCodeUnavailableError, readOpenCodeSession } from './opencode.ts';
+import { OpenCodeUnavailableError, readOpenCodeSession, readOpenCodeTurns } from './opencode.ts';
 import { readPromptParts } from './prompt-parts.ts';
 import { readSubagents } from './subagents.ts';
 
 const token = process.env.OPENCHAMBER_SERVICE_TOKEN;
 const CONTEXT_PATH = '/context';
 
-type ContextRequest = { sessionId?: unknown; model?: unknown };
+type ContextRequest = { sessionId?: unknown; model?: unknown; limit?: unknown };
 
 const notFound = (reason: NotFoundReason): ContextReport => ({ status: 'not-found', reason });
 
@@ -31,27 +31,30 @@ async function readContext(body: string): Promise<ContextReport> {
   if (typeof request.sessionId !== 'string' || request.sessionId === '') {
     return notFound('no-session');
   }
-  const model = typeof request.model === 'string' ? request.model : null;
+  const host = {
+    model: typeof request.model === 'string' ? request.model : null,
+    limit: typeof request.limit === 'number' && request.limit > 0 ? request.limit : null,
+  };
   const sessionId = request.sessionId;
 
   let usage: SessionUsage | null;
   try {
-    usage = await readUsage(sessionId);
+    usage = await readUsage(sessionId, readOpenCodeSession);
   } catch (error) {
     return notFound(error instanceof ReadError ? error.reason : 'failed');
   }
   if (!usage) {
     return notFound('no-data');
   }
-  const [parts, subagents] = await Promise.all([readPromptParts(sessionId), readSubagents(sessionId, (id) => readUsage(id).catch(() => null))]);
-  return buildReport(usage, parts, subagents, model);
+  const [parts, subagents] = await Promise.all([readPromptParts(sessionId), readSubagents(sessionId, (id) => readUsage(id, readOpenCodeTurns))]);
+  return buildReport(usage, parts, subagents, host);
 }
 
 /**
  * Claude Code first: OpenCode also logs those sessions, but only the transcript tells the cache
  * lifetime and keeps every tool result. Then OpenCode's own database.
  */
-async function readUsage(sessionId: string): Promise<SessionUsage | null> {
+async function readUsage<T>(sessionId: string, readOpenCode: (id: string) => Promise<T | null>): Promise<SessionUsage | T | null> {
   let claudeCode: SessionUsage | null;
   try {
     claudeCode = await readClaudeCodeSession(sessionId);
@@ -60,7 +63,7 @@ async function readUsage(sessionId: string): Promise<SessionUsage | null> {
   }
   if (claudeCode && claudeCode.turns.length > 0) return claudeCode;
   try {
-    return (await readOpenCodeSession(sessionId)) ?? claudeCode;
+    return (await readOpenCode(sessionId)) ?? claudeCode;
   } catch (error) {
     if (claudeCode) return claudeCode;
     throw new ReadError(error instanceof OpenCodeUnavailableError ? 'node-too-old' : 'database-unreadable');

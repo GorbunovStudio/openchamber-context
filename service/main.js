@@ -1,6 +1,3 @@
-import { createRequire } from "node:module";
-var __require = /* @__PURE__ */ createRequire(import.meta.url);
-
 // service/main.ts
 import http from "node:http";
 
@@ -9,7 +6,7 @@ import { existsSync, readFileSync } from "node:fs";
 import { homedir } from "node:os";
 import { join } from "node:path";
 var OPENCODE_DEFAULT = { share: 0.15, min: 16000 };
-var CLAUDE_CODE_COMPACTION = { tokens: 33000 };
+var CLAUDE_CODE_COMPACTION = { rule: { tokens: 33000 }, auto: true };
 function bufferTokens(rule, limit) {
   if ("tokens" in rule)
     return rule.tokens < limit ? rule.tokens : bufferTokens(OPENCODE_DEFAULT, limit);
@@ -21,30 +18,60 @@ function openCodeCompaction(directory) {
     for (const folder of [directory, join(directory, ".opencode")])
       files.push(join(folder, "opencode.json"), join(folder, "opencode.jsonc"));
   }
-  let rule = OPENCODE_DEFAULT;
-  for (const file of files) {
-    const buffer = readBuffer(file);
-    if (buffer !== null)
-      rule = buffer;
-  }
-  return rule;
+  const settings = { rule: OPENCODE_DEFAULT, auto: true };
+  for (const file of files)
+    Object.assign(settings, readSettings(file));
+  return settings;
 }
-function readBuffer(file) {
+function readSettings(file) {
   if (!existsSync(file))
-    return null;
+    return {};
   try {
     const text = readFileSync(file, "utf8").replace(/^\s*\/\/.*$/gm, "").replace(/\/\*[\s\S]*?\*\//g, "").replace(/,(\s*[}\]])/g, "$1");
-    const config = JSON.parse(text);
-    const value = config.compaction?.buffer ?? config.compaction?.reserved;
-    if (typeof value === "number" && value > 0)
-      return { tokens: value };
-    if (typeof value === "string" && /^\d+(\.\d+)?%$/.test(value))
-      return { share: Number.parseFloat(value) / 100, min: 0 };
-    return null;
+    const { compaction } = JSON.parse(text);
+    const rule = toRule(compaction?.buffer ?? compaction?.reserved);
+    return { ...rule ? { rule } : {}, ...typeof compaction?.auto === "boolean" ? { auto: compaction.auto } : {} };
   } catch {
-    return null;
+    return {};
   }
 }
+function toRule(value) {
+  if (typeof value === "number" && value > 0)
+    return { tokens: value };
+  if (typeof value === "string" && /^\d+(\.\d+)?%$/.test(value))
+    return { share: Number.parseFloat(value) / 100, min: 0 };
+  return null;
+}
+
+// service/describe.ts
+var MAX_CHARS = 200;
+var TARGET_KEYS = ["filePath", "file_path", "path", "url", "query", "name", "id", "description"];
+function describe({ input, reached }) {
+  const text = reached?.length ? [...new Set(reached.map((call) => `${call.tool} ${target(call.input)}`.trim()))].join(", ") : target(input);
+  return text.length > MAX_CHARS ? `${text.slice(0, MAX_CHARS - 1)}…` : text;
+}
+function target(input) {
+  const text = (key) => typeof input[key] === "string" ? input[key].trim() : "";
+  if (text("command"))
+    return firstLine(text("description") || text("command"));
+  if (text("code"))
+    return firstLine(text("code"));
+  if (text("pattern"))
+    return [text("pattern"), text("path")].filter(Boolean).join(" · ");
+  const key = TARGET_KEYS.find(text) ?? Object.keys(input).find(text);
+  if (!key)
+    return "";
+  return typeof input.offset === "number" ? `${firstLine(text(key))}:${input.offset}` : firstLine(text(key));
+}
+var firstLine = (text) => text.split(`
+`)[0];
+
+// service/estimate.ts
+var CLAUDE_RATIO = { charsPerToken: 2.5, tokensPerImage: 1500 };
+var DEFAULT_RATIO = { charsPerToken: 4, tokensPerImage: 750 };
+var isClaude = (model) => /claude/i.test(model ?? "");
+var tokenRatio = (claude) => claude ? CLAUDE_RATIO : DEFAULT_RATIO;
+var estimateTokens = ({ chars, images }, ratio) => Math.ceil(chars / ratio.charsPerToken) + images * ratio.tokensPerImage;
 
 // service/limits.ts
 var DEFAULT_LIMIT = 200000;
@@ -59,9 +86,16 @@ var KNOWN_LIMITS = {
   "claude-opus-4-8": ONE_MILLION,
   "claude-opus-4-7": ONE_MILLION
 };
-function contextLimit(model, catalogLimit) {
-  if (catalogLimit && catalogLimit > 0)
-    return catalogLimit;
+function contextLimit(usage, model, hostLimit) {
+  const { catalogLimit, limitSource, limitPending } = usage;
+  if (hostLimit && (usage.source === "opencode" || !catalogLimit)) {
+    return { tokens: hostLimit, estimated: limitSource === "server" && catalogLimit !== hostLimit };
+  }
+  if (catalogLimit)
+    return { tokens: catalogLimit, estimated: limitSource === "cache" || limitPending };
+  return { tokens: fallbackLimit(model), estimated: true };
+}
+function fallbackLimit(model) {
   if (!model)
     return DEFAULT_LIMIT;
   const id = model.toLowerCase();
@@ -71,40 +105,156 @@ function contextLimit(model, catalogLimit) {
   return KNOWN_LIMITS[bareId] ?? DEFAULT_LIMIT;
 }
 
+// service/model-limits.ts
+import { readFileSync as readFileSync2 } from "node:fs";
+import { homedir as homedir2 } from "node:os";
+import { join as join2 } from "node:path";
+var SERVICE_PATH = join2(homedir2(), ".local/state/opencode/service.json");
+var MODELS_CATALOG_PATH = join2(homedir2(), ".cache/opencode/models.json");
+var SERVICE_USER = "opencode";
+var REQUEST_TIMEOUT_MS = 2000;
+var MODELS_TTL_MS = 60000;
+var FAILURE_TTL_MS = 1e4;
+var MISS_TTL_MS = 1e4;
+var SETTLE_MS = 4000;
+var DEFAULT_ACCESS = { servicePath: SERVICE_PATH, fetch: (...args) => fetch(...args), now: Date.now };
+var positive = (value) => typeof value === "number" && value > 0 ? value : null;
+function toModelLimit(raw) {
+  const limit = { context: positive(raw?.context), input: positive(raw?.input) };
+  return limit.context === null && limit.input === null ? null : limit;
+}
+function compactionWindow(limit) {
+  const context = positive(limit.context);
+  const input = positive(limit.input);
+  if (context !== null && input !== null)
+    return Math.min(input, context);
+  return input ?? context;
+}
+function findModelLimit(response, providerID, modelID) {
+  const models = response?.data;
+  if (!Array.isArray(models))
+    return null;
+  const model = models.find((entry) => entry?.providerID === providerID && entry.id === modelID);
+  return toModelLimit(model?.limit);
+}
+var runtimeReads = new Map;
+var runtimeFailures = new Map;
+async function runtimeLimit(providerID, modelID, directory, access = DEFAULT_ACCESS) {
+  const key = JSON.stringify([directory, providerID, modelID]);
+  const now = access.now();
+  const known = runtimeReads.get(key);
+  const recent = known && now - known.readAt < (known.limit ? MODELS_TTL_MS : MISS_TTL_MS) ? known : undefined;
+  if (recent?.settled)
+    return { limit: recent.limit, pending: false };
+  const failedAt = runtimeFailures.get(key);
+  if (failedAt !== undefined && now - failedAt < FAILURE_TTL_MS)
+    return { limit: null, pending: false };
+  try {
+    const limit = findModelLimit(await fetchRuntimeModels(directory, access), providerID, modelID);
+    const since = recent?.since ?? now;
+    const settled = now - since >= SETTLE_MS || known?.settled === true && sameLimit(known.limit, limit);
+    runtimeReads.set(key, { limit, since, readAt: now, settled });
+    runtimeFailures.delete(key);
+    return { limit, pending: !settled };
+  } catch {
+    runtimeFailures.set(key, now);
+    return { limit: null, pending: false };
+  }
+}
+var sameLimit = (a, b) => a?.context === b?.context && a?.input === b?.input;
+async function fetchRuntimeModels(directory, access) {
+  const service = JSON.parse(readFileSync2(access.servicePath, "utf8"));
+  if (typeof service.url !== "string" || typeof service.password !== "string")
+    throw new Error("incomplete service file");
+  const query = directory ? `?location[directory]=${encodeURIComponent(directory)}` : "";
+  const answer = await access.fetch(`${service.url}/api/model${query}`, {
+    headers: { Authorization: `Basic ${Buffer.from(`${SERVICE_USER}:${service.password}`).toString("base64")}` },
+    signal: AbortSignal.timeout(REQUEST_TIMEOUT_MS)
+  });
+  if (!answer.ok)
+    throw new Error(`model list answered ${answer.status}`);
+  return await answer.json();
+}
+var catalog = null;
+function catalogLimit(providerID, modelID) {
+  try {
+    catalog ??= JSON.parse(readFileSync2(MODELS_CATALOG_PATH, "utf8"));
+  } catch {
+    return null;
+  }
+  return toModelLimit(catalog[providerID]?.models?.[modelID]?.limit);
+}
+
+// service/used-names.ts
+var emptyUsedNames = () => ({ skills: new Set, tools: new Set, namespaces: new Set });
+var SCRIPT_REACH = /\btools\s*(?:\??\.\s*([A-Za-z_$][\w$]*)|(?:\?\.)?\s*\[\s*(["'`])(.+?)\2\s*\])/g;
+function recordCall(used, tool, input, scriptCalls) {
+  used.tools.add(tool);
+  if (tool.toLowerCase() === "skill") {
+    for (const key of ["id", "name", "skill"])
+      if (typeof input[key] === "string")
+        used.skills.add(input[key]);
+  }
+  if (scriptCalls) {
+    for (const path of scriptCalls)
+      used.namespaces.add(path.split(".")[0]);
+  } else if (typeof input.code === "string") {
+    for (const match of input.code.matchAll(SCRIPT_REACH))
+      used.namespaces.add(match[1] ?? match[3]);
+  }
+}
+var callName = (server) => server.replace(/[^a-zA-Z0-9_-]/g, "_");
+function isUsed(part, { key, single }, used) {
+  if (part === "skills")
+    return used.skills.has(key);
+  const name = callName(key);
+  if (used.namespaces.has(key) || used.namespaces.has(name))
+    return true;
+  if (single)
+    return used.tools.has(name);
+  return [...used.tools].some((tool) => tool === name || tool.startsWith(`${name}_`) || tool.startsWith(`mcp__${name}__`));
+}
+
 // service/breakdown.ts
-var CHARS_PER_TOKEN = 4;
 var HISTORY_POINTS = 40;
 var TOP_CONTRIBUTORS = 5;
 var GROWTH_WINDOW = 10;
 var DEFAULT_CACHE_TTL_MS = 5 * 60000;
+var OPENCODE_CLAUDE_CACHE_TTL_MS = 60 * 60000;
 var MESSAGE_KINDS = ["user", "notices", "text", "reasoning", "toolCalls"];
 var PART_ORDER = ["agent", "instructions", "skills", "mcp", "codemode", "openchamber", "environment", "other"];
 var USABLE_PARTS = ["skills", "mcp", "codemode"];
-var estimateTokens = (chars) => Math.ceil(chars / CHARS_PER_TOKEN);
-function buildReport(usage, promptParts, subagents, requestedModel) {
+function buildReport(usage, promptParts, subagents, host) {
+  if (usage.compactedSinceLastTurn) {
+    return { status: "compacted", source: usage.source };
+  }
   const [first] = usage.turns;
   const last = usage.turns.at(-1);
   if (!first || !last) {
     return { status: "no-turn", source: usage.source };
   }
-  const model = usage.model ?? requestedModel;
-  const limit = contextLimit(model, usage.catalogLimit);
+  const model = usage.model ?? host.model;
+  const claude = usage.source === "claude-code" || isClaude(model);
+  const ratio = tokenRatio(claude);
+  const { tokens: limit, estimated: limitEstimated } = contextLimit(usage, model, host.limit);
   const total = last.context;
-  const used = usedNames(usage.toolCalls);
-  const systemUsed = clamp(first.context - estimateTokens(usage.firstUserMessageChars), total);
+  const systemUsed = clamp(first.context - estimateTokens(usage.firstCallMessages, ratio), total);
+  const charsToTokens = (chars) => estimateTokens({ chars, images: 0 }, ratio);
+  const promptChars = promptParts.flatMap((part) => part.items).reduce((chars, item) => chars + item.chars, 0);
+  const promptScale = fit(charsToTokens(promptChars), systemUsed);
   let prompt = systemUsed;
   const parts = [];
   for (const id of PART_ORDER) {
     const part = promptParts.find((candidate) => candidate.id === id);
     if (!part)
       continue;
-    const entries = part.items.map(({ label, translate, key, chars }) => ({
+    const entries = part.items.map(({ label, translate, key, fixed, single, chars }) => ({
       label,
       ...translate ? { translate } : {},
-      chars,
-      ...USABLE_PARTS.includes(id) ? { calls: callsFor(id, key, used) } : {}
+      size: chars,
+      ...USABLE_PARTS.includes(id) && !fixed ? { calls: isUsed(id, { key, single }, usage.used) ? 1 : 0 } : {}
     }));
-    const tokens = clamp(estimateTokens(sum(entries)), prompt);
+    const tokens = clamp(Math.round(charsToTokens(sum(entries)) * promptScale), prompt);
     if (tokens === 0)
       continue;
     parts.push({ id, tokens, items: split(tokens, entries, USABLE_PARTS.includes(id)) });
@@ -112,24 +262,31 @@ function buildReport(usage, promptParts, subagents, requestedModel) {
   }
   const toolsByName = new Map;
   for (const call of usage.toolCalls)
-    toolsByName.set(call.tool, (toolsByName.get(call.tool) ?? 0) + call.outputChars);
-  const toolEntries = [...toolsByName].map(([label, chars]) => ({ label, chars }));
-  const tools = clamp(estimateTokens(sum(toolEntries)), total - systemUsed);
-  const messageEntries = MESSAGE_KINDS.map((kind) => ({ label: kind, translate: true, chars: usage.messageChars[kind] }));
-  const messages = Math.max(0, total - systemUsed - tools);
+    toolsByName.set(call.tool, (toolsByName.get(call.tool) ?? 0) + estimateTokens(call.output, ratio));
+  const toolEntries = [...toolsByName].map(([label, size]) => ({ label, size }));
+  const messageEntries = MESSAGE_KINDS.map((kind) => ({ label: kind, translate: true, size: usage.messageChars[kind] }));
+  const conversation = total - systemUsed;
+  const toolScale = fit(sum(toolEntries) + charsToTokens(sum(messageEntries)), conversation);
+  const tools = clamp(Math.round(sum(toolEntries) * toolScale), conversation);
+  const messages = conversation - tools;
   const unused = parts.flatMap((part) => (part.items ?? []).filter((item) => item.calls === 0).map((item) => ({ category: part.id, label: item.label, tokens: item.tokens })));
   const contributors = [
-    ...usage.toolCalls.map((call) => ({ label: call.tool, detail: describe(call.input), category: "tools", tokens: estimateTokens(call.outputChars) })),
+    ...usage.toolCalls.map((call) => ({ label: call.tool, detail: describe(call), category: "tools", tokens: Math.round(estimateTokens(call.output, ratio) * toolScale) })),
     ...parts.flatMap((part) => (part.items ?? []).map((item) => ({ label: item.label, ...item.translate ? { translate: item.translate } : {}, detail: "", category: part.id, tokens: item.tokens })))
   ].sort((a, b) => b.tokens - a.tokens).slice(0, TOP_CONTRIBUTORS);
-  const buffer = bufferTokens(usage.compaction, limit);
-  const threshold = limit - buffer;
+  const window = compactionWindow({ context: limit, input: usage.inputLimit }) ?? limit;
+  const { rule, auto } = usage.compaction;
+  const threshold = auto ? window - bufferTokens(rule, window) : window;
   const growth = averageGrowth(usage.turns);
+  const near = auto && total + Math.max(last.output, growth ?? 0) >= threshold;
+  const limitsGiven = usage.limitSource === "server" || usage.limitSource === "provider";
   return {
     status: "ok",
     source: usage.source,
     model,
     limit,
+    limitEstimated,
+    limitPending: usage.limitPending,
     total,
     output: last.output,
     cacheRead: last.cacheRead,
@@ -138,12 +295,13 @@ function buildReport(usage, promptParts, subagents, requestedModel) {
       ...parts,
       { id: "tools", tokens: tools, items: split(tools, toolEntries) },
       { id: "messages", tokens: messages, items: split(messages, messageEntries) },
-      { id: "free", tokens: Math.max(0, limit - total) }
+      { id: "free", tokens: Math.max(0, threshold - total) }
     ],
     history: usage.turns.slice(-HISTORY_POINTS).map((turn) => turn.context),
-    compaction: { threshold, buffer, growth },
-    cache: { lastTurnAt: usage.lastTurnAt, ttlMs: usage.cacheTtlMs ?? DEFAULT_CACHE_TTL_MS, ttlKnown: usage.cacheTtlMs !== null },
-    compactionEstimated: usage.source === "claude-code",
+    compaction: { auto, threshold, buffer: limit - threshold, growth, near },
+    cache: { lastTurnAt: usage.lastTurnAt, ttlMs: usage.cacheTtlMs ?? (claude && usage.source === "opencode" ? OPENCODE_CLAUDE_CACHE_TTL_MS : DEFAULT_CACHE_TTL_MS), ttlKnown: usage.cacheTtlMs !== null },
+    compactionEstimated: usage.source === "claude-code" || limitEstimated || usage.limitPending || !limitsGiven,
+    charsPerToken: ratio.charsPerToken,
     contributors,
     unused,
     subagents
@@ -156,60 +314,25 @@ function averageGrowth(turns) {
     return null;
   return Math.round(deltas.reduce((total, delta) => total + delta, 0) / deltas.length);
 }
-function usedNames(calls) {
-  const skills = new Set;
-  const tools = [];
-  const code = [];
-  for (const call of calls) {
-    tools.push(call.tool);
-    if (call.tool === "skill") {
-      for (const key of ["name", "id"])
-        if (typeof call.input[key] === "string")
-          skills.add(call.input[key]);
-    }
-    if (typeof call.input.code === "string")
-      code.push(call.input.code);
-  }
-  return { skills, tools, code: code.join(`
-`) };
-}
-function callsFor(part, key, used) {
-  if (part === "skills")
-    return used.skills.has(key) ? 1 : 0;
-  const direct = used.tools.filter((tool) => tool === key || tool.startsWith(`${key}_`) || tool.startsWith(`mcp__${key}__`)).length;
-  const escaped = key.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
-  const scripted = used.code.match(new RegExp(`tools(?:\\.${escaped}\\b|\\[["']${escaped}["']\\])`, "g"))?.length ?? 0;
-  return direct + scripted;
-}
-function describe(input) {
-  for (const key of ["filePath", "file_path", "path", "command", "url", "pattern", "query", "name", "id", "description", "code"]) {
-    const value = input[key];
-    if (typeof value === "string" && value.trim()) {
-      const line = value.trim().split(`
-`)[0];
-      return line.length > 80 ? `${line.slice(0, 79)}…` : line;
-    }
-  }
-  return "";
-}
-var sum = (entries) => entries.reduce((total, entry) => total + entry.chars, 0);
+var sum = (entries) => entries.reduce((total, entry) => total + entry.size, 0);
 function split(tokens, entries, keepSingle = false) {
-  const chars = sum(entries);
-  if (chars === 0 || entries.length < 2 && !keepSingle)
+  const whole = sum(entries);
+  if (whole === 0 || entries.length < 2 && !keepSingle)
     return [];
-  return entries.map(({ label, translate, chars: size, calls }) => ({
+  return entries.map(({ label, translate, size, calls }) => ({
     label,
     ...translate ? { translate } : {},
-    tokens: Math.round(tokens * size / chars),
+    tokens: Math.round(tokens * size / whole),
     ...calls === undefined ? {} : { calls }
   })).filter((item) => item.tokens > 0).sort((a, b) => b.tokens - a.tokens);
 }
+var fit = (estimate, measured) => estimate > measured ? measured / estimate : 1;
 var clamp = (value, max) => Math.max(0, Math.min(value, max));
 
 // service/claude-code.ts
 import { existsSync as existsSync3, readdirSync, readFileSync as readFileSync3 } from "node:fs";
-import { homedir as homedir3 } from "node:os";
-import { join as join3 } from "node:path";
+import { homedir as homedir4 } from "node:os";
+import { join as join4 } from "node:path";
 
 // service/claude-agent.ts
 var CLAUDE_AGENT_PROVIDER = "claude-agent";
@@ -231,11 +354,10 @@ function claudeAgentWindow(db, model) {
 }
 
 // service/opencode.ts
-import { existsSync as existsSync2, readFileSync as readFileSync2 } from "node:fs";
-import { homedir as homedir2 } from "node:os";
-import { join as join2 } from "node:path";
-var DATABASE_PATH = join2(homedir2(), ".local/share/opencode/opencode.db");
-var MODELS_CATALOG_PATH = join2(homedir2(), ".cache/opencode/models.json");
+import { existsSync as existsSync2 } from "node:fs";
+import { homedir as homedir3 } from "node:os";
+import { join as join3 } from "node:path";
+var DATABASE_PATH = join3(homedir3(), ".local/share/opencode/opencode.db");
 
 class OpenCodeUnavailableError extends Error {
 }
@@ -252,75 +374,159 @@ async function readOpenCodeSession(sessionId) {
   if (!db)
     return null;
   try {
-    return readCurrent(db, sessionId) ?? readLegacy(db, sessionId);
+    const stored = readStoredSession(db, sessionId);
+    if (!stored)
+      return null;
+    const { modelRef, directory, ...session } = stored;
+    return { ...session, ...await usageLimits(db, modelRef, directory), compaction: openCodeCompaction(directory) };
   } finally {
     db.close();
   }
 }
+async function readOpenCodeTurns(sessionId) {
+  const db = await openDatabase();
+  if (!db)
+    return null;
+  try {
+    return readStoredSession(db, sessionId);
+  } finally {
+    db.close();
+  }
+}
+function readStoredSession(db, sessionId) {
+  return readCurrent(db, sessionId) ?? (hasTable(db, "message") ? readLegacy(db, sessionId) : null);
+}
+var hasTable = (db, name) => db.prepare("SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = ?").get(name) !== undefined;
 function readCurrent(db, sessionId) {
-  const rows = db.prepare("SELECT type, data FROM session_message WHERE session_id = ? ORDER BY seq").all(sessionId);
-  if (rows.length === 0)
+  const messages = readMessages(db, sessionId);
+  if (messages.length === 0)
     return null;
   const turns = [];
-  let toolCalls = [];
-  let messageChars = emptyMessageChars();
-  let firstUserMessageChars = null;
-  let last = null;
-  for (const row of rows) {
-    const data = JSON.parse(row.data);
-    if (row.type === "compaction" && data.status === "completed") {
-      toolCalls = [];
-      messageChars = emptyMessageChars();
-      messageChars.text += data.summary?.length ?? 0;
+  const used = emptyUsedNames();
+  let firstCall = -1;
+  let lastCall = -1;
+  let compaction = -1;
+  for (const [index, { type, data }] of messages.entries()) {
+    if (type === "compaction" && data.status === "completed")
+      compaction = index;
+    for (const skill of data.skills ?? [])
+      for (const name of [skill.id, skill.name])
+        if (name)
+          used.skills.add(name);
+    if (type !== "assistant")
       continue;
+    for (const { type: kind, name, state } of data.content ?? []) {
+      if (kind !== "tool")
+        continue;
+      recordCall(used, name ?? "tool", toInput(state?.input), scriptCalls(state)?.map(({ tool }) => tool));
     }
-    if (row.type === "user") {
-      const chars = data.text?.length ?? 0;
-      messageChars.user += chars;
-      firstUserMessageChars ??= chars;
-      continue;
-    }
-    if (row.type === "system" || row.type === "synthetic") {
-      messageChars.notices += data.text?.length ?? 0;
-      continue;
-    }
-    if (row.type !== "assistant")
-      continue;
-    for (const content of data.content ?? []) {
-      if (content.type === "text")
-        messageChars.text += content.text?.length ?? 0;
-      else if (content.type === "reasoning")
-        messageChars.reasoning += content.text?.length ?? 0;
-      else if (content.type === "tool") {
-        const input = content.state?.input ?? {};
-        messageChars.toolCalls += JSON.stringify(input).length;
-        const outputChars = (content.state?.content ?? []).reduce((total, part) => total + (part.text?.length ?? 0), 0);
-        toolCalls.push({ tool: content.name ?? "tool", input, outputChars });
-      }
-    }
-    if (!data.tokens)
-      continue;
-    const turn = toTurn(data.tokens);
-    if (turn.context === 0)
+    const turn = data.tokens ? toTurn(data.tokens) : null;
+    if (!turn || turn.context === 0)
       continue;
     turns.push(turn);
-    last = data;
+    if (firstCall < 0)
+      firstCall = index;
+    lastCall = index;
   }
-  const providerID = last?.model?.providerID ?? null;
-  const modelID = last?.model?.id ?? null;
+  const sent = emptyContents();
+  const start = messages.findLastIndex(({ type, data }, index) => index < lastCall && type === "compaction" && data.status === "completed");
+  if (start >= 0) {
+    const { summary, metadata } = messages[start].data;
+    sent.messageChars.text += summary?.length ?? 0;
+    const kept = messages.findIndex(({ id }) => id === metadata?.keepID);
+    if (kept >= 0)
+      for (const message of messages.slice(kept, start))
+        addMessage(sent, message, true);
+  }
+  for (const message of messages.slice(start + 1, Math.max(0, lastCall)))
+    addMessage(sent, message, false);
+  const beforeFirstCall = emptyContents();
+  for (const message of messages.slice(0, Math.max(0, firstCall)))
+    addMessage(beforeFirstCall, message, false);
+  const last = messages[lastCall]?.data;
+  const modelRef = last?.model?.id && last.model.providerID ? { providerID: last.model.providerID, modelID: last.model.id } : null;
   return {
     source: "opencode",
-    model: modelID ? `${providerID}/${modelID}` : null,
-    catalogLimit: catalogLimit(db, providerID, modelID),
+    model: modelRef ? `${modelRef.providerID}/${modelRef.modelID}` : null,
+    modelRef,
+    directory: sessionDirectory(db, sessionId),
     turns,
-    firstUserMessageChars: firstUserMessageChars ?? 0,
-    toolCalls,
-    messageChars,
+    compactedSinceLastTurn: compaction > lastCall,
+    firstCallMessages: sizeOf(beforeFirstCall),
+    toolCalls: sent.toolCalls,
+    used,
+    messageChars: sent.messageChars,
     lastTurnAt: last?.time?.completed ?? last?.time?.created ?? null,
-    cacheTtlMs: null,
-    compaction: openCodeCompaction(sessionDirectory(db, sessionId))
+    cacheTtlMs: null
   };
 }
+function readMessages(db, sessionId) {
+  const parts = new Map;
+  if (hasTable(db, "session_part")) {
+    const rows = db.prepare("SELECT message_id, type, data FROM session_part WHERE session_id = ? ORDER BY message_id, ordinal").all(sessionId);
+    for (const row of rows) {
+      const list = parts.get(row.message_id) ?? [];
+      list.push({ ...JSON.parse(row.data), type: row.type });
+      parts.set(row.message_id, list);
+    }
+  }
+  const rows = db.prepare("SELECT id, type, data FROM session_message WHERE session_id = ? ORDER BY seq").all(sessionId);
+  return rows.map(({ id, type, data: raw }) => {
+    const data = JSON.parse(raw);
+    return { id, type, data: { ...data, content: [...parts.get(id) ?? [], ...data.content ?? []] } };
+  });
+}
+var emptyContents = () => ({ toolCalls: [], messageChars: emptyMessageChars(), userImages: 0 });
+var KEPT_OUTPUT_CHARS = 1250;
+function addMessage(contents, { type, data }, kept) {
+  const { toolCalls, messageChars } = contents;
+  if (type === "user") {
+    messageChars.user += (data.text?.length ?? 0) + textChars(data.skills);
+    if (kept)
+      return;
+    for (const { mime, data: base64 } of data.files ?? []) {
+      if (mime === "text/plain")
+        messageChars.user += Math.floor((base64?.length ?? 0) * 3 / 4);
+      else
+        contents.userImages += 1;
+    }
+  } else if (type === "synthetic" || type === "system" && !kept) {
+    messageChars.notices += data.text?.length ?? 0;
+  } else if (type === "assistant") {
+    for (const part of data.content ?? []) {
+      if (part.type === "text")
+        messageChars.text += part.text?.length ?? 0;
+      else if (part.type === "reasoning" && !kept)
+        messageChars.reasoning += part.text?.length ?? 0;
+      else if (part.type === "tool") {
+        const input = toInput(part.state?.input);
+        messageChars.toolCalls += JSON.stringify(input).length;
+        const output = part.state?.content ?? [];
+        const chars = textChars(output) + (part.state?.error?.message?.length ?? 0);
+        const reached = scriptCalls(part.state);
+        toolCalls.push({
+          tool: part.name ?? "tool",
+          input,
+          ...reached ? { reached } : {},
+          output: kept ? { chars: Math.min(chars, KEPT_OUTPUT_CHARS), images: 0 } : { chars, images: output.filter((item) => item.type === "file").length }
+        });
+      }
+    }
+  }
+}
+function scriptCalls(state) {
+  if (state?.status !== "completed" && state?.status !== "error")
+    return;
+  return state.metadata?.toolCalls?.map(({ tool, input }) => ({ tool: tool ?? "tool", input: toInput(input) }));
+}
+var textChars = (items) => (items ?? []).reduce((total, { text }) => total + (text?.length ?? 0), 0);
+function sizeOf({ toolCalls, messageChars, userImages }) {
+  return {
+    chars: [...Object.values(messageChars), ...toolCalls.map(({ output }) => output.chars)].reduce((total, chars) => total + chars, 0),
+    images: toolCalls.reduce((total, { output }) => total + output.images, userImages)
+  };
+}
+var toInput = (input) => input && typeof input === "object" ? input : {};
 function readLegacy(db, sessionId) {
   const rows = db.prepare(`SELECT id,
               json_extract(data, '$.role') AS role,
@@ -343,13 +549,21 @@ function readLegacy(db, sessionId) {
     last = row;
   }
   const firstUser = rows.find((row) => row.role === "user");
-  const firstUserMessageChars = firstUser ? db.prepare(`SELECT coalesce(sum(length(json_extract(data, '$.text'))), 0) AS chars
+  const firstCallChars = firstUser ? db.prepare(`SELECT coalesce(sum(length(json_extract(data, '$.text'))), 0) AS chars
                     FROM part WHERE message_id = ? AND json_extract(data, '$.type') = 'text'`).get(firstUser.id)?.chars ?? 0 : 0;
   const toolRows = db.prepare(`SELECT json_extract(data, '$.tool') AS tool, json_extract(data, '$.state.input') AS input,
-              coalesce(length(json_extract(data, '$.state.output')), 0) AS chars
-         FROM part WHERE session_id = ? AND json_extract(data, '$.type') = 'tool'
-          AND json_extract(data, '$.state.time.compacted') IS NULL`).all(sessionId);
-  const toolCalls = toolRows.map((row) => ({ tool: row.tool ?? "tool", input: parseInput(row.input), outputChars: row.chars }));
+              coalesce(length(json_extract(data, '$.state.output')), 0) AS chars,
+              json_extract(data, '$.state.time.compacted') AS compacted
+         FROM part WHERE session_id = ? AND json_extract(data, '$.type') = 'tool'`).all(sessionId);
+  const toolCalls = [];
+  const used = emptyUsedNames();
+  for (const row of toolRows) {
+    const tool = row.tool ?? "tool";
+    const input = parseInput(row.input);
+    recordCall(used, tool, input);
+    if (row.compacted === null)
+      toolCalls.push({ tool, input, output: { chars: row.chars, images: 0 } });
+  }
   const kindRows = db.prepare(`SELECT json_extract(m.data, '$.role') AS role, json_extract(p.data, '$.type') AS type,
               coalesce(sum(CASE json_extract(p.data, '$.type')
                              WHEN 'tool' THEN length(json_extract(p.data, '$.state.input'))
@@ -369,14 +583,16 @@ function readLegacy(db, sessionId) {
   return {
     source: "opencode",
     model: last?.modelID ? `${last.providerID}/${last.modelID}` : null,
-    catalogLimit: last ? catalogLimit(db, last.providerID, last.modelID) : null,
+    modelRef: last?.modelID && last.providerID ? { providerID: last.providerID, modelID: last.modelID } : null,
+    directory: sessionDirectory(db, sessionId),
     turns,
-    firstUserMessageChars,
+    compactedSinceLastTurn: false,
+    firstCallMessages: { chars: firstCallChars, images: 0 },
     toolCalls,
+    used,
     messageChars,
     lastTurnAt: last?.completed ?? null,
-    cacheTtlMs: null,
-    compaction: openCodeCompaction(sessionDirectory(db, sessionId))
+    cacheTtlMs: null
   };
 }
 var emptyMessageChars = () => ({ user: 0, notices: 0, text: 0, reasoning: 0, toolCalls: 0 });
@@ -386,8 +602,7 @@ function sessionDirectory(db, sessionId) {
 }
 function parseInput(raw) {
   try {
-    const input = raw ? JSON.parse(raw) : {};
-    return input && typeof input === "object" ? input : {};
+    return toInput(raw ? JSON.parse(raw) : {});
   } catch {
     return {};
   }
@@ -400,24 +615,28 @@ function toTurn(tokens) {
     cacheRead
   };
 }
-var catalog = null;
-function catalogLimit(db, providerID, modelID) {
-  if (!providerID || !modelID)
-    return null;
-  if (providerID === CLAUDE_AGENT_PROVIDER)
-    return claudeAgentWindow(db, modelID);
-  try {
-    catalog ??= JSON.parse(readFileSync2(MODELS_CATALOG_PATH, "utf8"));
-  } catch {
-    return null;
+async function usageLimits(db, model, directory) {
+  if (!model)
+    return { catalogLimit: null, inputLimit: null, limitSource: null, limitPending: false };
+  const { providerID, modelID } = model;
+  if (providerID === CLAUDE_AGENT_PROVIDER) {
+    const window = claudeAgentWindow(db, modelID);
+    return { catalogLimit: window, inputLimit: null, limitSource: window ? "provider" : null, limitPending: false };
   }
-  return catalog[providerID]?.models?.[modelID]?.limit?.context ?? null;
+  const { limit: served, pending } = await runtimeLimit(providerID, modelID, directory);
+  const limit = served ?? catalogLimit(providerID, modelID);
+  return {
+    catalogLimit: limit?.context ?? limit?.input ?? null,
+    inputLimit: limit?.input ?? null,
+    limitSource: served ? "server" : limit ? "cache" : null,
+    limitPending: pending
+  };
 }
 
 // service/claude-code.ts
-var PROJECTS_PATH = join3(homedir3(), ".claude/projects");
-var SESSIONS_MAP_PATH = join3(homedir3(), ".local/share/opencode-claude/sessions.json");
-var MODELS_CATALOG_PATH2 = join3(homedir3(), ".local/share/opencode-claude/models.json");
+var PROJECTS_PATH = join4(homedir4(), ".claude/projects");
+var SESSIONS_MAP_PATH = join4(homedir4(), ".local/share/opencode-claude/sessions.json");
+var MODELS_CATALOG_PATH2 = join4(homedir4(), ".local/share/opencode-claude/models.json");
 var SYNTHETIC_MODEL = "<synthetic>";
 async function readClaudeCodeSession(sessionId) {
   const db = await openDatabase().catch(() => null);
@@ -437,6 +656,8 @@ function readTranscript(sessionId, db) {
   let model = null;
   let firstUserMessageChars = null;
   let toolCalls = [];
+  const used = emptyUsedNames();
+  let compactedSinceLastTurn = false;
   let messageChars = emptyMessageChars();
   const callsById = new Map;
   let lastTurnAt = null;
@@ -449,6 +670,7 @@ function readTranscript(sessionId, db) {
     if (line.type === "system" && line.subtype === "compact_boundary") {
       toolCalls = [];
       messageChars = emptyMessageChars();
+      compactedSinceLastTurn = true;
     }
     const message = line.message;
     if (!message)
@@ -456,6 +678,7 @@ function readTranscript(sessionId, db) {
     if (line.type === "assistant" && message.usage && message.id && message.model !== SYNTHETIC_MODEL) {
       turnsByMessage.set(message.id, toTurn2(message.usage));
       model = message.model ?? model;
+      compactedSinceLastTurn = false;
       if (line.timestamp)
         lastTurnAt = Date.parse(line.timestamp) || lastTurnAt;
       const written = message.usage.cache_creation;
@@ -471,10 +694,11 @@ function readTranscript(sessionId, db) {
         else if (block.type === "tool_use") {
           messageChars.toolCalls += JSON.stringify(block.input ?? {}).length;
           const input = block.input && typeof block.input === "object" ? block.input : {};
-          const call = { tool: (block.name ?? "tool").replace(/^mcp__openchamber__/, ""), input, outputChars: 0 };
+          const call = { tool: (block.name ?? "tool").replace(/^mcp__openchamber__/, ""), input, output: { chars: 0, images: 0 } };
           if (block.id && !callsById.has(block.id)) {
             callsById.set(block.id, call);
             toolCalls.push(call);
+            recordCall(used, call.tool, input);
           }
         }
       }
@@ -484,26 +708,37 @@ function readTranscript(sessionId, db) {
       for (const block of toolResults) {
         const call = block.tool_use_id ? callsById.get(block.tool_use_id) : undefined;
         if (call)
-          call.outputChars += contentChars(block.content);
+          call.output.chars += contentChars(block.content);
         else
-          toolCalls.push({ tool: "tool", input: {}, outputChars: contentChars(block.content) });
+          toolCalls.push({ tool: "tool", input: {}, output: { chars: contentChars(block.content), images: 0 } });
       }
       if (toolResults.length === 0) {
         const chars = contentChars(blocks);
         messageChars.user += chars;
+        for (const block of blocks) {
+          const command = block.text?.match(/<command-name>\/([^<]+)<\/command-name>/)?.[1];
+          if (command)
+            used.skills.add(command);
+        }
         if (firstUserMessageChars === null)
           firstUserMessageChars = chars;
       }
     }
   }
   const fullModel = link?.modelId ?? model;
+  const window = catalogLimit2(fullModel) ?? (fullModel && db ? claudeAgentWindow(db, fullModel) : null);
   return {
     source: "claude-code",
     model: fullModel,
-    catalogLimit: catalogLimit2(fullModel) ?? (fullModel && db ? claudeAgentWindow(db, fullModel) : null),
+    catalogLimit: window,
+    inputLimit: null,
+    limitSource: window ? "provider" : null,
+    limitPending: false,
     turns: [...turnsByMessage.values()].filter((turn) => turn.context > 0),
-    firstUserMessageChars: firstUserMessageChars ?? 0,
+    compactedSinceLastTurn,
+    firstCallMessages: { chars: firstUserMessageChars ?? 0, images: 0 },
     toolCalls,
+    used,
     messageChars,
     lastTurnAt,
     cacheTtlMs,
@@ -524,12 +759,12 @@ function findTranscript(transcriptId, cwd) {
     return null;
   const fileName = `${transcriptId}.jsonl`;
   if (cwd) {
-    const direct = join3(PROJECTS_PATH, projectFolder(cwd), fileName);
+    const direct = join4(PROJECTS_PATH, projectFolder(cwd), fileName);
     if (existsSync3(direct))
       return direct;
   }
   for (const folder of readdirSync(PROJECTS_PATH)) {
-    const candidate = join3(PROJECTS_PATH, folder, fileName);
+    const candidate = join4(PROJECTS_PATH, folder, fileName);
     if (existsSync3(candidate))
       return candidate;
   }
@@ -557,7 +792,7 @@ function contentChars(content) {
     return 0;
   if (typeof content === "string")
     return content.length;
-  return content.reduce((sum2, block) => sum2 + (block.text?.length ?? 0) + contentChars(block.content), 0);
+  return content.reduce((sum, block) => sum + (block.text?.length ?? 0) + contentChars(block.content), 0);
 }
 function catalogLimit2(model) {
   if (!model)
@@ -572,10 +807,10 @@ function catalogLimit2(model) {
 
 // service/prompt-parts.ts
 import { existsSync as existsSync4, readFileSync as readFileSync4 } from "node:fs";
-import { homedir as homedir4 } from "node:os";
-import { join as join4 } from "node:path";
-var DATABASE_PATH2 = join4(homedir4(), ".local/share/opencode/opencode.db");
-var GLOBAL_AGENT_FOLDERS = ["agents", "agent"].map((folder) => join4(homedir4(), ".config/opencode", folder));
+import { homedir as homedir5 } from "node:os";
+import { join as join5 } from "node:path";
+var DATABASE_PATH2 = join5(homedir5(), ".local/share/opencode/opencode.db");
+var GLOBAL_AGENT_FOLDERS = ["agents", "agent"].map((folder) => join5(homedir5(), ".config/opencode", folder));
 function partOf(key) {
   if (key === "core/skill-guidance")
     return "skills";
@@ -631,7 +866,7 @@ async function readPromptParts(sessionId) {
 var BLOCK_KEYS = { "core/environment": "environment", "core/date": "date" };
 function blockItems(key, value) {
   const whole = (chars) => [
-    BLOCK_KEYS[key] ? { label: BLOCK_KEYS[key], translate: true, key, chars } : { label: blockLabel(key), key, chars }
+    BLOCK_KEYS[key] ? { label: BLOCK_KEYS[key], translate: true, key, chars } : { label: blockLabel(key), key, fixed: true, chars }
   ];
   let data;
   try {
@@ -639,6 +874,8 @@ function blockItems(key, value) {
   } catch {
     return whole(value.length);
   }
+  if (key === "core/codemode" && Array.isArray(data?.blocks))
+    return catalogItems(data);
   const list = Array.isArray(data) ? data : key === "core/codemode" ? data.namespaces : null;
   if (!Array.isArray(list))
     return whole(stringChars(data));
@@ -646,6 +883,23 @@ function blockItems(key, value) {
     const label = itemLabel(item) ?? `${blockLabel(key)} ${index + 1}`;
     return { label, key: itemKey(item) ?? label, chars: stringChars(item) };
   });
+}
+function catalogItems({ header, blocks }) {
+  const namespaces = new Map;
+  let introduction = stringChars(header);
+  for (const { _tag, path, text } of blocks) {
+    const name = path?.[0];
+    if (!name) {
+      introduction += stringChars(text);
+      continue;
+    }
+    const item = namespaces.get(name) ?? { label: name, key: name, ...path.length === 1 && _tag !== "namespace" ? { single: true } : {}, chars: 0 };
+    namespaces.set(name, { ...item, chars: item.chars + stringChars(text) });
+  }
+  return [
+    { label: "introduction", translate: true, key: "core/codemode", fixed: true, chars: introduction },
+    ...namespaces.values()
+  ];
 }
 function itemKey(item) {
   if (!item || typeof item !== "object")
@@ -662,26 +916,26 @@ function itemLabel(item) {
     return null;
   const { name, server, path, id } = item;
   const label = [name, server, path, id].find((candidate) => typeof candidate === "string");
-  return typeof label === "string" ? label.replace(homedir4(), "~") : null;
+  return typeof label === "string" ? label.replace(homedir5(), "~") : null;
 }
 function stringChars(value) {
   if (typeof value === "string")
     return value.length;
   if (Array.isArray(value))
-    return value.reduce((sum2, item) => sum2 + stringChars(item), 0);
+    return value.reduce((sum, item) => sum + stringChars(item), 0);
   if (value && typeof value === "object")
-    return Object.values(value).reduce((sum2, item) => sum2 + stringChars(item), 0);
+    return Object.values(value).reduce((sum, item) => sum + stringChars(item), 0);
   return 0;
 }
 function agentPromptChars(agent, directory) {
   if (!/^[\w.-]+$/.test(agent))
     return 0;
   const folders = [
-    ...directory ? ["agents", "agent"].map((folder) => join4(directory, ".opencode", folder)) : [],
+    ...directory ? ["agents", "agent"].map((folder) => join5(directory, ".opencode", folder)) : [],
     ...GLOBAL_AGENT_FOLDERS
   ];
   for (const folder of folders) {
-    const file = join4(folder, `${agent}.md`);
+    const file = join5(folder, `${agent}.md`);
     if (!existsSync4(file))
       continue;
     const text = readFileSync4(file, "utf8");
@@ -692,7 +946,7 @@ function agentPromptChars(agent, directory) {
 
 // service/subagents.ts
 var MAX_SUBAGENTS = 20;
-async function readSubagents(sessionId, readUsage) {
+async function readSubagents(sessionId, readTurns) {
   const db = await openDatabase().catch(() => null);
   if (!db)
     return [];
@@ -706,7 +960,7 @@ async function readSubagents(sessionId, readUsage) {
   }
   const subagents = [];
   for (const child of children) {
-    const usage = await readUsage(child.id).catch(() => null);
+    const usage = await readTurns(child.id).catch(() => null);
     const turns = usage?.turns ?? [];
     subagents.push({
       id: child.id,
@@ -750,21 +1004,24 @@ async function readContext(body) {
   if (typeof request.sessionId !== "string" || request.sessionId === "") {
     return notFound("no-session");
   }
-  const model = typeof request.model === "string" ? request.model : null;
+  const host = {
+    model: typeof request.model === "string" ? request.model : null,
+    limit: typeof request.limit === "number" && request.limit > 0 ? request.limit : null
+  };
   const sessionId = request.sessionId;
   let usage;
   try {
-    usage = await readUsage(sessionId);
+    usage = await readUsage(sessionId, readOpenCodeSession);
   } catch (error) {
     return notFound(error instanceof ReadError ? error.reason : "failed");
   }
   if (!usage) {
     return notFound("no-data");
   }
-  const [parts, subagents] = await Promise.all([readPromptParts(sessionId), readSubagents(sessionId, (id) => readUsage(id).catch(() => null))]);
-  return buildReport(usage, parts, subagents, model);
+  const [parts, subagents] = await Promise.all([readPromptParts(sessionId), readSubagents(sessionId, (id) => readUsage(id, readOpenCodeTurns))]);
+  return buildReport(usage, parts, subagents, host);
 }
-async function readUsage(sessionId) {
+async function readUsage(sessionId, readOpenCode) {
   let claudeCode;
   try {
     claudeCode = await readClaudeCodeSession(sessionId);
@@ -774,7 +1031,7 @@ async function readUsage(sessionId) {
   if (claudeCode && claudeCode.turns.length > 0)
     return claudeCode;
   try {
-    return await readOpenCodeSession(sessionId) ?? claudeCode;
+    return await readOpenCode(sessionId) ?? claudeCode;
   } catch (error) {
     if (claudeCode)
       return claudeCode;

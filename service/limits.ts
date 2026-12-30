@@ -1,3 +1,5 @@
+import type { SessionUsage } from './breakdown.ts';
+
 const DEFAULT_LIMIT = 200_000;
 const ONE_MILLION = 1_000_000;
 
@@ -16,9 +18,24 @@ const KNOWN_LIMITS: Record<string, number> = {
   'claude-opus-4-7': ONE_MILLION,
 };
 
-/** The catalog's window when a source gives one, else what the model id tells. */
-export function contextLimit(model: string | null, catalogLimit: number | null): number {
-  if (catalogLimit && catalogLimit > 0) return catalogLimit;
+/** `estimated` when no source gave the window, or not one that can be relied on. */
+export type ContextLimit = { tokens: number; estimated: boolean };
+
+/**
+ * `hostLimit` is the window OpenChamber gives for the model that answered last. In an OpenCode session it comes
+ * first, and a different window from OpenCode's server means one of them is out of date. A Claude Code
+ * session has its provider's own catalog, so there the host only stands in for a missing one.
+ */
+export function contextLimit(usage: Pick<SessionUsage, 'source' | 'catalogLimit' | 'limitSource' | 'limitPending'>, model: string | null, hostLimit: number | null): ContextLimit {
+  const { catalogLimit, limitSource, limitPending } = usage;
+  if (hostLimit && (usage.source === 'opencode' || !catalogLimit)) {
+    return { tokens: hostLimit, estimated: limitSource === 'server' && catalogLimit !== hostLimit };
+  }
+  if (catalogLimit) return { tokens: catalogLimit, estimated: limitSource === 'cache' || limitPending };
+  return { tokens: fallbackLimit(model), estimated: true };
+}
+
+function fallbackLimit(model: string | null): number {
   if (!model) return DEFAULT_LIMIT;
   const id = model.toLowerCase();
   if (id.includes('1m')) return ONE_MILLION;

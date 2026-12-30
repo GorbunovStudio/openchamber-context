@@ -1,18 +1,16 @@
 import { connectHost } from '@openchamber/sdk';
-import type { HostClient, SessionSnapshot } from '@openchamber/sdk';
+import type { HostClient } from '@openchamber/sdk';
 import { applyHostReady, mountEmpty, mountSpinner } from '@openchamber/sdk/ui';
 
 import type { ContextReport } from '../service/breakdown.ts';
+import { createSessionLoader } from './session-loader.ts';
+import type { HostSession, View } from './session-loader.ts';
 import { STYLES, renderReport, setLocale } from './view.ts';
 import type { ViewState } from './view.ts';
 import type { Messages } from './i18n.ts';
 
 const root = document.querySelector<HTMLElement>('#root')!;
 let host: HostClient;
-// Only the latest request may paint: an answer for a session left behind is dropped.
-let loadRequest = 0;
-let shownSessionKey: string | null = null;
-let shownSessionId: string | null = null;
 let shownLocale: string | undefined;
 let m: Messages = setLocale(undefined);
 const state: ViewState = { open: new Set(), sections: new Map() };
@@ -31,6 +29,7 @@ function boot() {
   }).observe(root);
 
   host = connectHost();
+  const loader = createSessionLoader(requestReport, show);
   host.onReady((context) => {
     applyHostReady(context, document.documentElement);
     // A language change redraws: the same session would otherwise keep its old words.
@@ -38,49 +37,40 @@ function boot() {
       shownLocale = context.locale;
       m = setLocale(context.locale);
       document.documentElement.lang = context.locale || 'en';
-      shownSessionKey = null;
+      loader.invalidate();
     }
-    // A turn ends when `busy` goes back to false: that is when the numbers move.
-    const sessionKey = context.session ? `${context.session.id}|${context.session.busy}` : '';
-    if (sessionKey === shownSessionKey) return;
-    const sessionId = context.session?.id ?? null;
-    const sessionChanged = sessionId !== shownSessionId;
-    shownSessionKey = sessionKey;
-    shownSessionId = sessionId;
-    if (sessionChanged) {
-      state.open.clear();
-      state.sections.clear();
-    }
-    if (context.session) void load(context.session, sessionChanged);
-    else showEmpty(...m.empty.noSession);
+    loader.update(context.session);
   });
+  host.onSession((session) => loader.update(session));
 }
 
-async function load(session: SessionSnapshot, sessionChanged: boolean) {
-  const request = ++loadRequest;
-  // A new session starts on a spinner; the same session keeps its numbers until the new ones arrive.
-  if (sessionChanged || !root.hasChildNodes()) {
+async function requestReport(session: HostSession): Promise<ContextReport> {
+  const result = await host.serviceRequest({
+    method: 'POST',
+    path: '/context',
+    body: JSON.stringify({ sessionId: session.id, model: session.model, limit: session.context?.limit }),
+  });
+  return JSON.parse(result.body) as ContextReport;
+}
+
+function show(view: View) {
+  if (view.kind === 'no-session') return showEmpty(...m.empty.noSession);
+  if (view.kind === 'unreachable') return showEmpty(m.empty.notFound, m.empty.unreachable);
+  if (view.kind === 'loading') {
+    state.open.clear();
+    state.sections.clear();
     root.replaceChildren();
     mountSpinner(root, { size: 'sm', label: m.empty.loading });
-  }
-  let report: ContextReport;
-  try {
-    const result = await host.serviceRequest({
-      method: 'POST',
-      path: '/context',
-      body: JSON.stringify({ sessionId: session.id, model: session.model }),
-    });
-    report = JSON.parse(result.body) as ContextReport;
-  } catch {
-    if (request === loadRequest) showEmpty(m.empty.notFound, m.empty.unreachable);
     return;
   }
-  if (request !== loadRequest) return;
+  const { report } = view;
   if (report.status === 'ok') {
     root.replaceChildren();
     renderReport(root, report, state);
   } else if (report.status === 'no-turn') {
     showEmpty(...m.empty.noTurn);
+  } else if (report.status === 'compacted') {
+    showEmpty(...m.empty.compacted);
   } else {
     showEmpty(m.empty.notFound, m.empty.reasons[report.reason] ?? m.empty.reasons.failed);
   }
