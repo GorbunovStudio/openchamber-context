@@ -34,10 +34,10 @@ A long agent session fills its window with things you never see: skills, MCP ins
 | | |
 |---|---|
 | 🧮 **Window usage** | Total of the last call against the model's window, a stacked bar and a legend by category. Each category unfolds: skills, MCP servers, instruction files, tools, messages. |
-| 📉 **Compaction** | Auto-compaction threshold on the bar, average growth per call over the last 10 calls, and the curve of the last 40 calls. |
-| 🔥 **Cache state** | Warm, or expired with what the next message will read again without cache. |
+| 📉 **Compaction** | Auto-compaction threshold on the bar, a notice when the next call may reach it, average growth per call over the last 10 calls, and the curve of the last 40 calls. |
+| 🔥 **Cache state** | Warm, or expired with what the next message will read again without cache. *Probably*, when the lifetime is not reported. |
 | 🏋️ **Largest items** | The biggest pieces of the context: a tool output, a skill… |
-| 💤 **Loaded for nothing** | Skills, MCP servers and Code Mode namespaces present in the prompt but never called. |
+| 💤 **Loaded for nothing** | Skills, MCP servers and Code Mode namespaces present in the prompt but never used in the session, even before a compaction. |
 | 🤖 **Subagents** | Subagents launched by the session and the tokens they processed. |
 | 🌗 **Theme & language** | Follows OpenChamber's theme and `locale`: English and French, English for any other language. |
 | 🔒 **Read-only by design** | Only reads session files and databases, and asks the local OpenCode server for its model list; never writes anything. |
@@ -58,7 +58,7 @@ A long agent session fills its window with things you never see: skills, MCP ins
 ## Using it
 
 - **Unfold a category**: click it in the legend to see its items and their size.
-- **Refresh**: nothing to click. The tab updates when the session changes and when a call ends. It never polls the service; only the cache line is recomputed locally every 30 s.
+- **Refresh**: nothing to click. The tab updates when the session changes, when a turn ends and, on hosts that send the measured context (OpenChamber 2.12 does), after each reply and each compaction. It only asks again on its own while OpenCode is still loading the models of a project, for a few seconds; the cache line is recomputed locally every 30 s.
 
 ## How it works
 
@@ -78,31 +78,36 @@ flowchart LR
 
 The tab runs in a sandboxed iframe with no access to the disk. It goes through `host.serviceRequest` to a local Node service that OpenChamber starts (`contributes.service`). The service listens on `127.0.0.1` and requires the `OPENCHAMBER_SERVICE_TOKEN` token.
 
-The service only returns ids and names (skills, tools). Texts and number formatting live in `status/i18n.ts`; adding a language means adding a `Messages` dictionary to `CATALOG`.
+The service returns ids and names (skills, tools), subagent titles, and for the largest items what the call touched: a path, a command, an address. Texts and number formatting live in `status/i18n.ts`; adding a language means adding a `Messages` dictionary to `CATALOG`.
 
 ### Sources (read-only)
 
 - **Claude Code** first: the Claude provider maps the OpenChamber id (`ses_…`) to the transcript `~/.claude/projects/<encoded cwd>/<id>.jsonl`, in OpenCode's `kv` table (`plugin:<hex id>:sessions/ses_…`, `claudeSessionID`), formerly in `~/.local/share/opencode-claude/sessions.json`. The cache lifetime comes from `usage.cache_creation` (5 min or 1 h), the window from the provider's catalog (`kv` key `plugin:<hex id>:models`, formerly `~/.local/share/opencode-claude/models.json`).
-- **OpenCode**: `~/.local/share/opencode/opencode.db` through `node:sqlite`. Format 2.x (`session_message`), then the older format (`message`, `part`). Window from the running OpenCode server first: the service reads its URL and password in `~/.local/state/opencode/service.json` and calls `GET /api/model` on it, read-only. Then from `~/.cache/opencode/models.json`, then from a built-in table, shown as estimated.
+- **OpenCode**: `~/.local/share/opencode/opencode.db` through `node:sqlite`. Format 2.x (`session_message`, with the content in `session_part` or inline), then the older format (`message`, `part`). After a compaction, only the summary, the messages kept beside it (tool outputs cut to 1,250 characters, as OpenCode does) and what followed count.
+- **Model limits**: the window comes from OpenChamber, when the host gives it. The input limit, and the window otherwise, come from the running OpenCode server: the service reads its URL and password in `~/.local/state/opencode/service.json` and calls `GET /api/model` on it, read-only. That list is incomplete while OpenCode loads a project, so it is read again until it settles. Then `~/.cache/opencode/models.json`, which ignores your config, then a built-in table. Limits that are not confirmed, or on which the two disagree, are shown as estimated.
 - **Prompt blocks**: `instruction_state` and `instruction_blob` (skills, AGENTS.md, MCP instructions, Code Mode catalog, OpenChamber context, environment), and the agent's `.md` file.
 - **Subagents**: `session_v2.parent_id`.
-- **Compaction**: `compaction.buffer` from the `opencode.json(c)` files (global, project, `.opencode/`), 15 % and at least 16 k by default ([docs](https://opencode.ai/docs/compaction/)). Claude Code: a 33 k reserve observed in `/context`, shown as estimated.
+- **Compaction**: `compaction.buffer` and `compaction.auto` from the `opencode.json(c)` files (global, project and the folders above it, `.opencode/`), 15 % and at least 16 k by default ([docs](https://opencode.ai/docs/compaction/)). Claude Code: a 33 k reserve observed in `/context`, shown as estimated.
 
 ### Service API
 
 | Route | Body | Response |
 |---|---|---|
 | `GET /health` | | `{}` |
-| `POST /context` | `{ sessionId, model }` | `{ status: 'ok', … }`, `{ status: 'no-turn', source }` or `{ status: 'not-found', reason }` |
+| `POST /context` | `{ sessionId, model, limit }` | `{ status: 'ok', … }`, `{ status: 'no-turn', source }`, `{ status: 'compacted', source }` or `{ status: 'not-found', reason }` |
+
+`model` and `limit` (the model's window) are what the host knows, both optional. `compacted` means a compaction finished after the last reply: the total is unknown until the next one. In an `ok` answer, `limitPending` says the limits may still change within seconds.
 
 `/context` always answers `200`: every problem comes back as a `reason` the tab words (`bad-request`, `no-session`, `no-data`, `node-too-old`, `database-unreadable`, `transcript-unreadable`, `failed`). The full shape is `ContextReport` in `service/breakdown.ts`.
 
 ## Limits
 
-- Only the total is exact. Everything else is estimated at 4 characters per token; the items under *Messages* are a proportional split.
+- Only the total is exact. Everything else is estimated at 2.5 characters per token for Claude models and 4 for the others, plus a flat 1,500 or 750 tokens per image a tool returned; the items under *Messages* are a proportional split.
+- *Free* is the room left before compaction. *Unavailable* is the rest of the window: what the compaction setting keeps free, and what lies beyond the model's input limit.
+- The compaction point is where OpenCode starts to compact, but it also counts the last reply and what follows it, so compaction can come a little before the total reaches it.
 - *System and tool definitions* is a remainder: tool schemas are stored nowhere.
-- *Loaded for nothing* spots calls by tool name and by `tools.<server>` in Code Mode scripts; an indirect use can slip through.
-- Without a known cache lifetime (OpenCode), 5 min is assumed and the line says *probably*.
+- *Loaded for nothing* spots skills the agent loaded or you invoked, calls by tool name, and what Code Mode scripts called; an indirect use can slip through.
+- OpenCode does not store the cache lifetime: 1 h is assumed for Claude models, 5 min for the others, and the line says *probably*.
 - A Claude Code session resumed in a new transcript only shows the current transcript.
 
 ## Development
@@ -111,7 +116,7 @@ The service only returns ids and names (skills, tools). Texts and number formatt
 bun install
 bun run build   # status/main.js (browser) + service/main.js (Node), via openchamber-guest-bundle
 bun run check   # openchamber-guest-check
-bun run test    # node --test "service/*.test.ts"
+bun run test    # node --test, service/ and status/
 ```
 
 <details>
@@ -120,7 +125,8 @@ bun run test    # node --test "service/*.test.ts"
 ```
 package.json             manifest (openchamber.contributes: panel, service)
 status/index.html        page loaded in the iframe
-status/main.ts           tab orchestration: host events, loading, stale answers dropped
+status/main.ts           tab: host events, what each answer shows
+status/session-loader.ts when to load and refresh, stale answers dropped
 status/view.ts           rendering and styles
 status/i18n.ts           EN / FR dictionaries and number formatting
 service/main.ts          local HTTP service, Claude Code then OpenCode
@@ -129,9 +135,11 @@ service/claude-agent.ts  Claude provider state in OpenCode's kv: transcript link
 service/opencode.ts      OpenCode database reader
 service/prompt-parts.ts  system prompt blocks
 service/subagents.ts     child sessions
-service/compaction.ts    compaction buffer from the settings
+service/compaction.ts    compaction settings
 service/model-limits.ts  model limits from the running OpenCode server, then models.json
-service/limits.ts        model window size
+service/limits.ts        model window size, host first
+service/estimate.ts      tokens from characters and images
+service/used-names.ts    skills, servers and namespaces the session used
 service/breakdown.ts     report: categories, contributors, cache, unused items
 docs/screenshots/        README screenshots
 ```
