@@ -87,10 +87,10 @@ export type ContextReport =
       /** The limits may change within seconds: worth asking again. */
       limitPending: boolean;
       /**
-       * `threshold` is where compaction starts or, with `auto` off, what a request may fill. `inputLimit` is what a
-       * request may fill, `buffer` the window left above `threshold`. `near`: the next call may reach it.
+       * `threshold` is where compaction starts or, with `auto` off, what a request may fill. `buffer` is the window
+       * left above it. `near`: the next call may reach it.
        */
-      compaction: { auto: boolean; threshold: number; inputLimit: number; buffer: number; growth: number | null; near: boolean };
+      compaction: { auto: boolean; threshold: number; buffer: number; growth: number | null; near: boolean };
       cache: { lastTurnAt: number | null; ttlMs: number; ttlKnown: boolean };
       compactionEstimated: boolean;
       /** What the estimated sizes divide by. */
@@ -215,7 +215,7 @@ export function buildReport(usage: SessionUsage, promptParts: PromptPart[], suba
       { id: 'free', tokens: Math.max(0, threshold - total) },
     ],
     history: usage.turns.slice(-HISTORY_POINTS).map((turn) => turn.context),
-    compaction: { auto, threshold, inputLimit: window, buffer: limit - threshold, growth, near },
+    compaction: { auto, threshold, buffer: limit - threshold, growth, near },
     cache: { lastTurnAt: usage.lastTurnAt, ttlMs: usage.cacheTtlMs ?? (claude && usage.source === 'opencode' ? OPENCODE_CLAUDE_CACHE_TTL_MS : DEFAULT_CACHE_TTL_MS), ttlKnown: usage.cacheTtlMs !== null },
     compactionEstimated: usage.source === 'claude-code' || limitEstimated || usage.limitPending || !limitsGiven,
     charsPerToken: ratio.charsPerToken,

@@ -11,7 +11,7 @@ export type UsedNames = {
 export const emptyUsedNames = (): UsedNames => ({ skills: new Set(), tools: new Set(), namespaces: new Set() });
 
 /** `tools.slack`, `tools?.slack`, `tools["exa-ai"]`, `tools?.['exa-ai']`. */
-export const SCRIPT_REACH = /\btools\s*(?:\??\.\s*([A-Za-z_$][\w$]*)|(?:\?\.)?\s*\[\s*(["'`])(.+?)\2\s*\])/g;
+const SCRIPT_REACH = /\btools\s*(?:\??\.\s*([A-Za-z_$][\w$]*)|(?:\?\.)?\s*\[\s*(["'`])(.+?)\2\s*\])/g;
 
 /**
  * `scriptCalls` are the tool paths OpenCode recorded for a finished Code Mode script (`slack.slack_read_thread`).

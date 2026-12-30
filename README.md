@@ -87,7 +87,7 @@ The service returns ids and names (skills, tools), subagent titles, and for the 
 - **Model limits**: the window comes from OpenChamber, when the host gives it. The input limit, and the window otherwise, come from the running OpenCode server: the service reads its URL and password in `~/.local/state/opencode/service.json` and calls `GET /api/model` on it, read-only. That list is incomplete while OpenCode loads a project, so it is read again until it settles. Then `~/.cache/opencode/models.json`, which ignores your config, then a built-in table. Limits that are not confirmed, or on which the two disagree, are shown as estimated.
 - **Prompt blocks**: `instruction_state` and `instruction_blob` (skills, AGENTS.md, MCP instructions, Code Mode catalog, OpenChamber context, environment), and the agent's `.md` file.
 - **Subagents**: `session_v2.parent_id`.
-- **Compaction**: `compaction.buffer` and `compaction.auto` from the `opencode.json(c)` files (global, project and the folders above it, `.opencode/`), 15 % and at least 16 k by default ([docs](https://opencode.ai/docs/compaction/)). Claude Code: a 33 k reserve observed in `/context`, shown as estimated.
+- **Compaction**: `compaction.buffer` and `compaction.auto` from the `opencode.json(c)` files (global, project, `.opencode/`), 15 % and at least 16 k by default ([docs](https://opencode.ai/docs/compaction/)). Claude Code: a 33 k reserve observed in `/context`, shown as estimated.
 
 ### Service API
 
@@ -102,7 +102,7 @@ The service returns ids and names (skills, tools), subagent titles, and for the 
 
 ## Limits
 
-- Only the total is exact. Everything else is estimated at 2.5 characters per token for Claude models and 4 for the others, plus a flat 1,500 or 750 tokens per image a tool returned; the items under *Messages* are a proportional split. Estimates that add up to more than was measured are scaled down together.
+- Only the total is exact. Everything else is estimated at 2.5 characters per token for Claude models and 4 for the others, plus a flat 1,500 or 750 tokens per image an OpenCode tool returned; the items under *Messages* are a proportional split. Estimates that add up to more than was measured are scaled down together.
 - *Free* is the room left before compaction. *Unavailable* is the rest of the window: what the compaction setting keeps free, and what lies beyond the model's input limit.
 - The compaction point is where OpenCode starts to compact, but it also counts the last reply and what follows it, so compaction can come a little before the total reaches it.
 - *System and tool definitions* is a remainder: tool schemas are stored nowhere.

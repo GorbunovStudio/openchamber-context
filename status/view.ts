@@ -67,8 +67,7 @@ export function renderReport(root: HTMLElement, report: Report, state: ViewState
   const shown = report.categories.filter((category) => category.tokens > 0 && category.id !== 'free');
   const { compaction } = report;
   // Like /context: the room past the compaction point is not free to use.
-  const { kept, outside } = unavailable(report);
-  const reserve = kept + outside;
+  const reserve = Math.min(compaction.buffer, Math.max(0, report.limit - report.total));
   const freeTokens = report.categories.find((category) => category.id === 'free')?.tokens ?? 0;
 
   root.append(drawHeader(report, percent, tone, shown));
@@ -172,21 +171,9 @@ function drawHeader(report: Report, percent: number, tone: string, shown: Catego
   return header;
 }
 
-/** What is left of the window past the compaction point: the part the setting keeps free, then the part no request may fill. */
-export function unavailable({ compaction, limit, total }: Pick<Report, 'compaction' | 'limit' | 'total'>): { kept: number; outside: number } {
-  const from = (start: number, end: number) => Math.max(0, end - Math.max(start, total));
-  return { kept: from(compaction.threshold, compaction.inputLimit), outside: from(compaction.inputLimit, limit) };
-}
-
-function reserveTitle(report: Report): string {
-  const { compactionEstimated, source } = report;
-  const { kept, outside } = unavailable(report);
-  const estimated = source === 'claude-code' ? m.compaction.reserveEstimated : m.compaction.limitsEstimated;
-  return [
-    ...(kept > 0 ? [m.compaction.kept(formatTokens(kept))] : []),
-    ...(outside > 0 ? [m.compaction.outside(formatTokens(outside))] : []),
-    ...(compactionEstimated ? [estimated] : []),
-  ].join(' ');
+function reserveTitle({ compactionEstimated, source }: Report): string {
+  if (!compactionEstimated) return m.compaction.reserve;
+  return `${m.compaction.reserve} ${source === 'claude-code' ? m.compaction.reserveEstimated : m.compaction.limitsEstimated}`;
 }
 
 /** The model, with its provider (or the harness) in front when the id does not carry it. */

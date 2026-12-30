@@ -187,7 +187,7 @@ function addMessage(contents: Contents, { type, data }: Message, kept: boolean) 
     messageChars.user += (data.text?.length ?? 0) + textChars(data.skills);
     if (kept) return;
     for (const { mime, data: base64 } of data.files ?? []) {
-      if (mime === 'text/plain' || mime === 'application/x-directory') messageChars.user += Math.floor(((base64?.length ?? 0) * 3) / 4);
+      if (mime === 'text/plain') messageChars.user += Math.floor(((base64?.length ?? 0) * 3) / 4);
       else contents.userImages += 1;
     }
   } else if (type === 'synthetic' || (type === 'system' && !kept)) {

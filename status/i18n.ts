@@ -14,8 +14,7 @@ export type Messages = {
     near: string;
     left: (tokens: string, threshold: string) => string;
     reached: (threshold: string) => string;
-    kept: (tokens: string) => string;
-    outside: (tokens: string) => string;
+    reserve: string;
     estimated: string;
     reserveEstimated: string;
     limitsEstimated: string;
@@ -88,8 +87,7 @@ const fr: Messages = {
     near: 'Compaction proche',
     left: (tokens, threshold) => `Encore ≈ ${tokens} avant le seuil de compaction (${threshold}). Un des prochains appels peut résumer la conversation.`,
     reached: (threshold) => `Seuil de compaction atteint (${threshold}). Un des prochains appels peut résumer la conversation.`,
-    kept: (tokens) => `${tokens} gardés libres par le réglage de compaction.`,
-    outside: (tokens) => `${tokens} au-delà de ce que le modèle accepte en entrée.`,
+    reserve: "La place au-delà du seuil de compaction : gardée libre par le réglage de compaction, ou refusée en entrée par le modèle.",
     estimated: '(estimé)',
     reserveEstimated: 'Estimation : Claude Code ne documente pas cette réserve.',
     limitsEstimated: "Estimation : OpenCode n'a pas confirmé les limites de ce modèle.",
@@ -177,8 +175,7 @@ const en: Messages = {
     near: 'Compaction is near',
     left: (tokens, threshold) => `≈ ${tokens} left before the compaction point (${threshold}). One of the next calls may summarize the conversation.`,
     reached: (threshold) => `Compaction point reached (${threshold}). One of the next calls may summarize the conversation.`,
-    kept: (tokens) => `${tokens} kept free by the compaction setting.`,
-    outside: (tokens) => `${tokens} beyond what the model accepts as input.`,
+    reserve: 'The room past the compaction point: kept free by the compaction setting, or not accepted by the model as input.',
     estimated: '(estimated)',
     reserveEstimated: 'Estimated: Claude Code does not document this reserve.',
     limitsEstimated: "Estimated: OpenCode did not confirm this model's limits.",

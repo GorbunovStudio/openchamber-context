@@ -113,9 +113,8 @@ function readTranscript(sessionId: string, db: Database | null): SessionUsage | 
       const toolResults = blocks.filter((block) => block.type === 'tool_result');
       for (const block of toolResults) {
         const call = block.tool_use_id ? callsById.get(block.tool_use_id) : undefined;
-        const output = { chars: contentChars(block.content), images: imageCount(block.content) };
-        if (!call) toolCalls.push({ tool: 'tool', input: {}, output });
-        else call.output = { chars: call.output.chars + output.chars, images: call.output.images + output.images };
+        if (call) call.output.chars += contentChars(block.content);
+        else toolCalls.push({ tool: 'tool', input: {}, output: { chars: contentChars(block.content), images: 0 } });
       }
       if (toolResults.length === 0) {
         const chars = contentChars(blocks);
@@ -200,10 +199,6 @@ function contentChars(content: string | ContentBlock[] | undefined): number {
   if (!content) return 0;
   if (typeof content === 'string') return content.length;
   return content.reduce((sum, block) => sum + (block.text?.length ?? 0) + contentChars(block.content), 0);
-}
-
-function imageCount(content: string | ContentBlock[] | undefined): number {
-  return typeof content === 'object' ? content.filter((block) => block.type === 'image').length : 0;
 }
 
 function catalogLimit(model: string | null): number | null {

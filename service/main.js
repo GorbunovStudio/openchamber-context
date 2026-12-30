@@ -4,7 +4,7 @@ import http from "node:http";
 // service/compaction.ts
 import { existsSync, readFileSync } from "node:fs";
 import { homedir } from "node:os";
-import { dirname, join } from "node:path";
+import { join } from "node:path";
 var OPENCODE_DEFAULT = { share: 0.15, min: 16000 };
 var CLAUDE_CODE_COMPACTION = { rule: { tokens: 33000 }, auto: true };
 function bufferTokens(rule, limit) {
@@ -13,24 +13,22 @@ function bufferTokens(rule, limit) {
   return Math.max(Math.round(limit * rule.share), rule.min);
 }
 function openCodeCompaction(directory) {
-  const above = directory ? foldersDownTo(directory) : [];
-  const folders = [join(homedir(), ".config/opencode"), ...above, ...above.map((folder) => join(folder, ".opencode"))];
-  const settings = { rule: OPENCODE_DEFAULT, auto: true };
-  for (const folder of folders) {
-    for (const name of ["opencode.json", "opencode.jsonc"])
-      Object.assign(settings, readSettings(join(folder, name)));
+  const files = [join(homedir(), ".config/opencode/opencode.json"), join(homedir(), ".config/opencode/opencode.jsonc")];
+  if (directory) {
+    for (const folder of [directory, join(directory, ".opencode")])
+      files.push(join(folder, "opencode.json"), join(folder, "opencode.jsonc"));
   }
+  const settings = { rule: OPENCODE_DEFAULT, auto: true };
+  for (const file of files)
+    Object.assign(settings, readSettings(file));
   return settings;
-}
-function foldersDownTo(directory) {
-  const parent = dirname(directory);
-  return parent === directory ? [directory] : [...foldersDownTo(parent), directory];
 }
 function readSettings(file) {
   if (!existsSync(file))
     return {};
   try {
-    const { compaction } = parseJsonc(readFileSync(file, "utf8"));
+    const text = readFileSync(file, "utf8").replace(/^\s*\/\/.*$/gm, "").replace(/\/\*[\s\S]*?\*\//g, "").replace(/,(\s*[}\]])/g, "$1");
+    const { compaction } = JSON.parse(text);
     const rule = toRule(compaction?.buffer ?? compaction?.reserved);
     return { ...rule ? { rule } : {}, ...typeof compaction?.auto === "boolean" ? { auto: compaction.auto } : {} };
   } catch {
@@ -44,46 +42,10 @@ function toRule(value) {
     return { share: Number.parseFloat(value) / 100, min: 0 };
   return null;
 }
-function parseJsonc(text) {
-  const bare = text.replace(/("(?:\\.|[^"\\])*")|\/\/.*|\/\*[\s\S]*?\*\//g, (_, string) => string ?? "");
-  return JSON.parse(bare.replace(/("(?:\\.|[^"\\])*")|,(?=\s*[}\]])/g, (_, string) => string ?? ""));
-}
-
-// service/used-names.ts
-var emptyUsedNames = () => ({ skills: new Set, tools: new Set, namespaces: new Set });
-var SCRIPT_REACH = /\btools\s*(?:\??\.\s*([A-Za-z_$][\w$]*)|(?:\?\.)?\s*\[\s*(["'`])(.+?)\2\s*\])/g;
-function recordCall(used, tool, input, scriptCalls) {
-  used.tools.add(tool);
-  if (tool.toLowerCase() === "skill") {
-    for (const key of ["id", "name", "skill"])
-      if (typeof input[key] === "string")
-        used.skills.add(input[key]);
-  }
-  if (scriptCalls) {
-    for (const path of scriptCalls)
-      used.namespaces.add(path.split(".")[0]);
-  } else if (typeof input.code === "string") {
-    for (const match of input.code.matchAll(SCRIPT_REACH))
-      used.namespaces.add(match[1] ?? match[3]);
-  }
-}
-var callName = (server) => server.replace(/[^a-zA-Z0-9_-]/g, "_");
-function isUsed(part, { key, single }, used) {
-  if (part === "skills")
-    return used.skills.has(key);
-  const name = callName(key);
-  if (used.namespaces.has(key) || used.namespaces.has(name))
-    return true;
-  if (single)
-    return used.tools.has(name);
-  return [...used.tools].some((tool) => tool === name || tool.startsWith(`${name}_`) || tool.startsWith(`mcp__${name}__`));
-}
 
 // service/describe.ts
 var MAX_CHARS = 200;
 var TARGET_KEYS = ["filePath", "file_path", "path", "url", "query", "name", "id", "description"];
-var SETUP_LINE = /^(?:#|(?:cd|set|export)\s|\w+=\S*$)/;
-var LEADING_CD = /^cd\s+(?:"[^"]*"|'[^']*'|[^\s;&]+)\s*(?:&&|;)\s*/;
 function describe({ input, reached }) {
   const text = reached?.length ? [...new Set(reached.map((call) => `${call.tool} ${target(call.input)}`.trim()))].join(", ") : target(input);
   return text.length > MAX_CHARS ? `${text.slice(0, MAX_CHARS - 1)}…` : text;
@@ -91,9 +53,9 @@ function describe({ input, reached }) {
 function target(input) {
   const text = (key) => typeof input[key] === "string" ? input[key].trim() : "";
   if (text("command"))
-    return firstLine(text("description")) || commandLine(text("command"));
+    return firstLine(text("description") || text("command"));
   if (text("code"))
-    return scriptLine(text("code"));
+    return firstLine(text("code"));
   if (text("pattern"))
     return [text("pattern"), text("path")].filter(Boolean).join(" · ");
   const key = TARGET_KEYS.find(text) ?? Object.keys(input).find(text);
@@ -103,16 +65,6 @@ function target(input) {
 }
 var firstLine = (text) => text.split(`
 `)[0];
-var linesOf = (text) => text.split(`
-`).map((line) => line.trim()).filter(Boolean);
-function commandLine(command) {
-  const lines = linesOf(command).map((line) => line.replace(LEADING_CD, ""));
-  return lines.find((line) => !SETUP_LINE.test(line)) ?? lines[0];
-}
-function scriptLine(code) {
-  const lines = linesOf(code);
-  return lines.find((line) => line.search(SCRIPT_REACH) >= 0) ?? lines[0];
-}
 
 // service/estimate.ts
 var CLAUDE_RATIO = { charsPerToken: 2.5, tokensPerImage: 1500 };
@@ -233,6 +185,36 @@ function catalogLimit(providerID, modelID) {
   return toModelLimit(catalog[providerID]?.models?.[modelID]?.limit);
 }
 
+// service/used-names.ts
+var emptyUsedNames = () => ({ skills: new Set, tools: new Set, namespaces: new Set });
+var SCRIPT_REACH = /\btools\s*(?:\??\.\s*([A-Za-z_$][\w$]*)|(?:\?\.)?\s*\[\s*(["'`])(.+?)\2\s*\])/g;
+function recordCall(used, tool, input, scriptCalls) {
+  used.tools.add(tool);
+  if (tool.toLowerCase() === "skill") {
+    for (const key of ["id", "name", "skill"])
+      if (typeof input[key] === "string")
+        used.skills.add(input[key]);
+  }
+  if (scriptCalls) {
+    for (const path of scriptCalls)
+      used.namespaces.add(path.split(".")[0]);
+  } else if (typeof input.code === "string") {
+    for (const match of input.code.matchAll(SCRIPT_REACH))
+      used.namespaces.add(match[1] ?? match[3]);
+  }
+}
+var callName = (server) => server.replace(/[^a-zA-Z0-9_-]/g, "_");
+function isUsed(part, { key, single }, used) {
+  if (part === "skills")
+    return used.skills.has(key);
+  const name = callName(key);
+  if (used.namespaces.has(key) || used.namespaces.has(name))
+    return true;
+  if (single)
+    return used.tools.has(name);
+  return [...used.tools].some((tool) => tool === name || tool.startsWith(`${name}_`) || tool.startsWith(`mcp__${name}__`));
+}
+
 // service/breakdown.ts
 var HISTORY_POINTS = 40;
 var TOP_CONTRIBUTORS = 5;
@@ -316,7 +298,7 @@ function buildReport(usage, promptParts, subagents, host) {
       { id: "free", tokens: Math.max(0, threshold - total) }
     ],
     history: usage.turns.slice(-HISTORY_POINTS).map((turn) => turn.context),
-    compaction: { auto, threshold, inputLimit: window, buffer: limit - threshold, growth, near },
+    compaction: { auto, threshold, buffer: limit - threshold, growth, near },
     cache: { lastTurnAt: usage.lastTurnAt, ttlMs: usage.cacheTtlMs ?? (claude && usage.source === "opencode" ? OPENCODE_CLAUDE_CACHE_TTL_MS : DEFAULT_CACHE_TTL_MS), ttlKnown: usage.cacheTtlMs !== null },
     compactionEstimated: usage.source === "claude-code" || limitEstimated || usage.limitPending || !limitsGiven,
     charsPerToken: ratio.charsPerToken,
@@ -503,7 +485,7 @@ function addMessage(contents, { type, data }, kept) {
     if (kept)
       return;
     for (const { mime, data: base64 } of data.files ?? []) {
-      if (mime === "text/plain" || mime === "application/x-directory")
+      if (mime === "text/plain")
         messageChars.user += Math.floor((base64?.length ?? 0) * 3 / 4);
       else
         contents.userImages += 1;
@@ -725,11 +707,10 @@ function readTranscript(sessionId, db) {
       const toolResults = blocks.filter((block) => block.type === "tool_result");
       for (const block of toolResults) {
         const call = block.tool_use_id ? callsById.get(block.tool_use_id) : undefined;
-        const output = { chars: contentChars(block.content), images: imageCount(block.content) };
-        if (!call)
-          toolCalls.push({ tool: "tool", input: {}, output });
+        if (call)
+          call.output.chars += contentChars(block.content);
         else
-          call.output = { chars: call.output.chars + output.chars, images: call.output.images + output.images };
+          toolCalls.push({ tool: "tool", input: {}, output: { chars: contentChars(block.content), images: 0 } });
       }
       if (toolResults.length === 0) {
         const chars = contentChars(blocks);
@@ -812,9 +793,6 @@ function contentChars(content) {
   if (typeof content === "string")
     return content.length;
   return content.reduce((sum, block) => sum + (block.text?.length ?? 0) + contentChars(block.content), 0);
-}
-function imageCount(content) {
-  return typeof content === "object" ? content.filter((block) => block.type === "image").length : 0;
 }
 function catalogLimit2(model) {
   if (!model)
